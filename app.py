@@ -4,12 +4,9 @@ from flask import Flask, jsonify, make_response, render_template_string, request
 
 app = Flask(__name__)
 
-DB_PATH = os.environ.get("ADDFLEX_DB", "addflex.db")
+DB_PATH = os.environ.get("ADDFLEX_DB", "addflex_arena.db")
 COOKIE_NAME = "addflex_uid"
-
-ADSTERRA_KEY = "ef4e571dc070cd45e21024024e9113df"
-ADSTERRA_SRC = "https://bauval.org/22/ef4e571dc070cd45e21024024e9113df"
-VIDEO_AD_URL = os.environ.get("ADDFLEX_VIDEO_AD_URL", "").strip()
+OWNER_ID = os.environ.get("ADDFLEX_OWNER_ID", "OWNER_01").strip().upper()
 
 ROOMS = ["General", "Flex Zone", "Gaming", "Squad", "Clips"]
 SHOP_ITEMS = [
@@ -33,8 +30,7 @@ def init_db():
                 user_id TEXT PRIMARY KEY,
                 username TEXT NOT NULL DEFAULT 'Player',
                 handle TEXT NOT NULL DEFAULT 'player',
-                coins INTEGER NOT NULL DEFAULT 50,
-                ads_watched INTEGER NOT NULL DEFAULT 0,
+                coins INTEGER NOT NULL DEFAULT 100,
                 flex_score INTEGER NOT NULL DEFAULT 0,
                 equipped_badge TEXT NOT NULL DEFAULT 'Rookie',
                 bio TEXT NOT NULL DEFAULT ''
@@ -48,6 +44,7 @@ def init_db():
                 author_id TEXT NOT NULL,
                 author_name TEXT NOT NULL,
                 author_handle TEXT NOT NULL,
+                is_owner INTEGER NOT NULL DEFAULT 0,
                 room TEXT NOT NULL DEFAULT 'General',
                 content TEXT NOT NULL,
                 likes INTEGER NOT NULL DEFAULT 0,
@@ -113,15 +110,15 @@ def init_db():
         if conn.execute("SELECT COUNT(*) AS c FROM posts").fetchone()["c"] == 0:
             conn.execute(
                 """
-                INSERT INTO posts (author_id, author_name, author_handle, room, content, flexes)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO posts (author_id, author_name, author_handle, is_owner, room, content, flexes)
+                VALUES (?, ?, ?, 1, ?, ?, ?)
                 """,
-                ("BOT_01", "Arena Bot", "arenabot", "General", "AddFlex Arena live hai — ID, Username aur @Handle sab active hain.", 5),
+                (OWNER_ID, "Arena Owner", "owner", "General", "AddFlex Arena Owner Edition live hai — clean social feed, rooms, polls, shop aur BG music.", 12),
             )
         if conn.execute("SELECT COUNT(*) AS c FROM polls").fetchone()["c"] == 0:
             conn.execute(
                 "INSERT INTO polls (question, opt_a, opt_b) VALUES (?, ?, ?)",
-                ("Next Arena event kaunsa ho?", "1v1 Flex Battle", "Squad Clip Night"),
+                ("Arena ka next highlight kya ho?", "Owner Flex Showcase", "Squad Clip Night"),
             )
 
 
@@ -142,7 +139,7 @@ def clean_handle(raw, fallback_id):
 
 def clean_username(raw, fallback_handle):
     name = " ".join(str(raw or "").strip().split())
-    return (name[:28] if len(name) >= 2 else fallback_handle.replace("_", " ").title())
+    return name[:28] if len(name) >= 2 else fallback_handle.replace("_", " ").title()
 
 
 def get_current_user():
@@ -151,7 +148,11 @@ def get_current_user():
         return None
     with get_db() as conn:
         row = conn.execute("SELECT * FROM users WHERE user_id = ?", (uid,)).fetchone()
-        return dict(row) if row else None
+        if not row:
+            return None
+        user = dict(row)
+        user["is_owner"] = user["user_id"] == OWNER_ID
+        return user
 
 
 def push_notif(conn, user_id, message):
@@ -183,9 +184,7 @@ def index():
         notifs=notifs,
         rooms=ROOMS,
         shop_items=SHOP_ITEMS,
-        adsterra_key=ADSTERRA_KEY,
-        adsterra_src=ADSTERRA_SRC,
-        video_ad_url=VIDEO_AD_URL,
+        owner_id=OWNER_ID,
     )
 
 
@@ -206,17 +205,17 @@ def api_login():
     with get_db() as conn:
         existing = conn.execute("SELECT * FROM users WHERE user_id = ?", (uid,)).fetchone()
         if existing:
-            conn.execute(
-                "UPDATE users SET username = ?, handle = ? WHERE user_id = ?",
-                (username, handle, uid),
-            )
+            conn.execute("UPDATE users SET username = ?, handle = ? WHERE user_id = ?", (username, handle, uid))
         else:
+            start_coins = 500 if uid == OWNER_ID else 100
+            start_badge = "Owner" if uid == OWNER_ID else "Rookie"
             conn.execute(
-                "INSERT INTO users (user_id, username, handle) VALUES (?, ?, ?)",
-                (uid, username, handle),
+                "INSERT INTO users (user_id, username, handle, coins, equipped_badge) VALUES (?, ?, ?, ?, ?)",
+                (uid, username, handle, start_coins, start_badge),
             )
             push_notif(conn, uid, f"Welcome {username} (@{handle})! Arena ID {uid} ready.")
         user = dict(conn.execute("SELECT * FROM users WHERE user_id = ?", (uid,)).fetchone())
+        user["is_owner"] = user["user_id"] == OWNER_ID
     resp = make_response(jsonify({"ok": True, "user": user}))
     is_https = request.is_secure or request.headers.get("X-Forwarded-Proto", "").lower() == "https"
     resp.set_cookie(COOKIE_NAME, uid, httponly=True, samesite="Lax", secure=is_https, max_age=60 * 60 * 24 * 30)
@@ -238,6 +237,7 @@ def api_profile():
             (username, handle, bio, user["user_id"]),
         )
         updated = dict(conn.execute("SELECT * FROM users WHERE user_id = ?", (user["user_id"],)).fetchone())
+        updated["is_owner"] = updated["user_id"] == OWNER_ID
     return jsonify({"ok": True, "user": updated})
 
 
@@ -251,15 +251,32 @@ def api_create_post():
     content = str(data.get("content", "")).strip()
     if not content or len(content) > 320:
         return jsonify({"ok": False, "error": "Post 1-320 chars ki honi chahiye."}), 400
+    is_owner = 1 if user["user_id"] == OWNER_ID else 0
     with get_db() as conn:
         conn.execute(
             """
-            INSERT INTO posts (author_id, author_name, author_handle, room, content)
-            VALUES (?, ?, ?, ?, ?)
+            INSERT INTO posts (author_id, author_name, author_handle, is_owner, room, content)
+            VALUES (?, ?, ?, ?, ?, ?)
             """,
-            (user["user_id"], user["username"], user["handle"], room, content),
+            (user["user_id"], user["username"], user["handle"], is_owner, room, content),
         )
         conn.execute("UPDATE users SET flex_score = flex_score + 5 WHERE user_id = ?", (user["user_id"],))
+    return jsonify({"ok": True})
+
+
+@app.route("/api/posts/<int:post_id>", methods=["DELETE"])
+def api_delete_post(post_id):
+    user = get_current_user()
+    if not user:
+        return jsonify({"ok": False, "error": "Login required."}), 401
+    with get_db() as conn:
+        post = conn.execute("SELECT id, author_id FROM posts WHERE id = ?", (post_id,)).fetchone()
+        if not post:
+            return jsonify({"ok": False, "error": "Not found."}), 404
+        if post["author_id"] != user["user_id"] and user["user_id"] != OWNER_ID:
+            return jsonify({"ok": False, "error": "Sirf author ya Owner delete kar sakta hai."}), 403
+        conn.execute("DELETE FROM post_reactions WHERE post_id = ?", (post_id,))
+        conn.execute("DELETE FROM posts WHERE id = ?", (post_id,))
     return jsonify({"ok": True})
 
 
@@ -288,9 +305,25 @@ def api_react_post(post_id):
             (2 if kind == "like" else 10, post["author_id"]),
         )
         if post["author_id"] != user["user_id"]:
-            push_notif(conn, post["author_id"], f"@{user['handle']} ({user['user_id']}) ne tumhari post par {kind} kiya.")
+            push_notif(conn, post["author_id"], f"@{user['handle']} ne tumhari post par {kind} kiya.")
         updated = dict(conn.execute("SELECT id, likes, flexes FROM posts WHERE id = ?", (post_id,)).fetchone())
     return jsonify({"ok": True, "post": updated})
+
+
+@app.route("/api/polls", methods=["POST"])
+def api_create_poll():
+    user = get_current_user()
+    if not user or user["user_id"] != OWNER_ID:
+        return jsonify({"ok": False, "error": "Owner permission required."}), 403
+    data = request.get_json(silent=True) or {}
+    q = str(data.get("question", "")).strip()[:120]
+    a = str(data.get("opt_a", "")).strip()[:40]
+    b = str(data.get("opt_b", "")).strip()[:40]
+    if not q or not a or not b:
+        return jsonify({"ok": False, "error": "Question aur dono options bharo."}), 400
+    with get_db() as conn:
+        conn.execute("INSERT INTO polls (question, opt_a, opt_b) VALUES (?, ?, ?)", (q, a, b))
+    return jsonify({"ok": True})
 
 
 @app.route("/api/polls/<int:poll_id>/vote", methods=["POST"])
@@ -321,7 +354,7 @@ def api_shop_buy():
     if not item:
         return jsonify({"ok": False, "error": "Item not found."}), 404
     if user["coins"] < item["cost"]:
-        return jsonify({"ok": False, "error": "AdCoins kam hain, Watch Ad se kamao."}), 400
+        return jsonify({"ok": False, "error": "Coins kam hain."}), 400
     with get_db() as conn:
         conn.execute(
             "UPDATE users SET coins = coins - ?, equipped_badge = ?, flex_score = flex_score + 25 WHERE user_id = ?",
@@ -329,6 +362,7 @@ def api_shop_buy():
         )
         push_notif(conn, user["user_id"], f"{item['name']} unlock aur equip ho gaya!")
         updated = dict(conn.execute("SELECT * FROM users WHERE user_id = ?", (user["user_id"],)).fetchone())
+        updated["is_owner"] = updated["user_id"] == OWNER_ID
     return jsonify({"ok": True, "user": updated})
 
 
@@ -358,47 +392,26 @@ def api_dms():
     return jsonify({"ok": True})
 
 
-@app.route("/api/reward-ad", methods=["POST"])
-def api_reward_ad():
-    user = get_current_user()
-    if not user:
-        return jsonify({"ok": False, "error": "Login required."}), 401
-    raw_sec = (request.get_json(silent=True) or {}).get("seconds", 5)
-    try:
-        seconds = int(raw_sec)
-    except (TypeError, ValueError):
-        seconds = 5
-    seconds = max(1, min(seconds, 60))
-    reward = seconds
-    with get_db() as conn:
-        conn.execute(
-            "UPDATE users SET coins = coins + ?, ads_watched = ads_watched + 1, flex_score = flex_score + ? WHERE user_id = ?",
-            (reward, max(5, seconds * 2), user["user_id"]),
-        )
-        push_notif(conn, user["user_id"], f"{seconds}s ad dekha: +{reward} AdCoins mile.")
-        updated = dict(conn.execute("SELECT * FROM users WHERE user_id = ?", (user["user_id"],)).fetchone())
-    return jsonify({"ok": True, "seconds": seconds, "reward": reward, "user": updated})
-
-
 INDEX_HTML = r"""<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>AddFlex Arena</title>
+  <title>AddFlex Arena · Owner Edition</title>
   <style>
-    :root { --bg:#050914; --panel:#0c152b; --panel2:#122042; --line:rgba(255,255,255,.1); --text:#eef4ff; --muted:#93a4c3; --accent:#38bdf8; --accent2:#a855f7; --ok:#22c55e; --err:#f87171; }
+    :root { --bg:#050914; --panel:#0c152b; --panel2:#122042; --line:rgba(255,255,255,.1); --text:#eef4ff; --muted:#93a4c3; --accent:#38bdf8; --accent2:#a855f7; --gold:#f59e0b; --ok:#22c55e; --err:#f87171; }
     * { box-sizing:border-box; }
     body { margin:0; font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif; background:radial-gradient(circle at top,#112046 0%,var(--bg) 55%); color:var(--text); min-height:100vh; }
     header { position:sticky; top:0; z-index:30; display:flex; flex-wrap:wrap; gap:8px; align-items:center; justify-content:space-between; padding:12px 16px; background:rgba(12,21,43,.95); backdrop-filter:blur(10px); border-bottom:1px solid var(--line); }
     .brand { display:flex; align-items:center; gap:10px; font-weight:900; font-size:17px; }
+    .owner-tag { padding:2px 8px; border-radius:999px; font-size:11px; font-weight:800; background:rgba(245,158,11,.18); color:#fcd34d; border:1px solid rgba(245,158,11,.45); }
     .controls { display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
     .pill { padding:6px 10px; border-radius:999px; background:rgba(255,255,255,.07); border:1px solid var(--line); font-size:12px; font-weight:700; }
     button { cursor:pointer; border:0; border-radius:10px; padding:8px 12px; font-weight:700; font-size:13px; background:var(--accent); color:#04101f; }
     button.secondary { background:rgba(255,255,255,.1); color:var(--text); border:1px solid var(--line); }
     button.flex-btn { background:linear-gradient(135deg,var(--accent),var(--accent2)); color:#fff; }
-    button:disabled { opacity:.45; cursor:not-allowed; }
-    .layout { max-width:1160px; margin:18px auto; padding:0 14px; display:grid; grid-template-columns:210px 1fr 330px; gap:16px; }
+    button.danger { background:rgba(248,113,113,.16); color:#fca5a5; border:1px solid rgba(248,113,113,.35); }
+    .layout { max-width:1160px; margin:18px auto; padding:0 14px; display:grid; grid-template-columns:210px 1fr 300px; gap:16px; }
     @media (max-width:980px) { .layout { grid-template-columns:1fr; } }
     .card { background:var(--panel); border:1px solid var(--line); border-radius:16px; padding:14px; margin-bottom:14px; }
     .sticky { position:sticky; top:74px; }
@@ -407,12 +420,11 @@ INDEX_HTML = r"""<!doctype html>
     textarea,input,select { width:100%; border-radius:10px; border:1px solid var(--line); background:#070d1d; color:var(--text); padding:10px; font-size:14px; }
     .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
     .post,.shop-item,.poll-box { padding:12px; border-radius:12px; background:rgba(255,255,255,.03); border:1px solid var(--line); margin-bottom:10px; }
+    .post.owner-post { border-color:rgba(245,158,11,.42); box-shadow:0 0 0 1px rgba(245,158,11,.12) inset; }
     .meta { font-size:12px; color:var(--muted); margin-bottom:4px; }
-    .ad-box { width:300px; min-height:250px; margin:0 auto; border-radius:12px; overflow:hidden; background:#070d1d; }
-    video.ad-video { width:100%; max-height:230px; border-radius:12px; background:#000; display:block; margin:10px auto; }
     .hidden { display:none !important; }
-    .modal,.overlay { position:fixed; inset:0; z-index:70; display:none; align-items:center; justify-content:center; padding:16px; background:rgba(2,6,15,.88); }
-    .modal.open,.overlay.open { display:flex; }
+    .modal { position:fixed; inset:0; z-index:70; display:none; align-items:center; justify-content:center; padding:16px; background:rgba(2,6,15,.88); }
+    .modal.open { display:flex; }
     .box { position:relative; width:100%; max-width:410px; background:var(--panel); border:1px solid var(--line); border-radius:18px; padding:20px; }
     .close-x { position:absolute; top:12px; right:12px; width:34px; height:34px; padding:0; border-radius:999px; font-size:20px; background:rgba(255,255,255,.12); color:var(--text); }
     .msg { font-size:13px; color:var(--ok); }
@@ -429,18 +441,12 @@ INDEX_HTML = r"""<!doctype html>
         <path d="M16 6L25 25h-4.4l-1.6-3.7h-6L11.4 25H7L16 6zm0 8.3l-1.6 3.8h3.2L16 14.3z" fill="#060d1f"/>
       </svg>
       <span>AddFlex Arena</span>
+      <span class="owner-tag">OWNER MODE</span>
     </div>
     <div class="controls">
       <span class="pill" id="userBadge">Not Logged In</span>
-      <span class="pill" id="coinsBadge">AdCoins: 0</span>
+      <span class="pill" id="coinsBadge">Coins: 0</span>
       <span class="pill" id="flexBadge">Flex: 0</span>
-      <select id="adDurationSelect" style="width:auto;padding:7px 9px;font-size:12px;">
-        <option value="5">5s Ad (+5)</option>
-        <option value="10">10s Ad (+10)</option>
-        <option value="15">15s Ad (+15)</option>
-        <option value="30">30s Ad (+30)</option>
-      </select>
-      <button type="button" onclick="startWatchAd()">Watch Ad</button>
       <button type="button" class="secondary" id="musicBtn" onclick="toggleMusic()">Music: OFF</button>
       <button type="button" class="secondary hidden" id="switchIdBtn" onclick="openAuthModal(true)">Switch ID</button>
     </div>
@@ -474,12 +480,19 @@ INDEX_HTML = r"""<!doctype html>
         </div>
         <div class="card" id="feedList">
           {% for p in posts %}
-          <div class="post" data-room="{{ p.room }}" data-text="{{ (p.author_id ~ ' ' ~ p.author_name ~ ' ' ~ p.author_handle ~ ' ' ~ p.content)|lower }}">
-            <div class="meta"><strong>{{ p.author_name }}</strong> @{{ p.author_handle }} · {{ p.author_id }} · #{{ p.room }} · {{ p.created_at }}</div>
+          <div class="post {% if p.is_owner %}owner-post{% endif %}" data-room="{{ p.room }}" data-text="{{ (p.author_id ~ ' ' ~ p.author_name ~ ' ' ~ p.author_handle ~ ' ' ~ p.content)|lower }}">
+            <div class="meta">
+              <strong>{{ p.author_name }}</strong> @{{ p.author_handle }} · {{ p.author_id }}
+              {% if p.is_owner %}<span class="owner-tag">OWNER</span>{% endif %}
+              · #{{ p.room }} · {{ p.created_at }}
+            </div>
             <div class="body"></div>
             <div class="row" style="margin-top:8px;">
               <button type="button" class="secondary" onclick="reactPost({{ p.id }}, 'like', this)">Like (<span class="c">{{ p.likes }}</span>)</button>
               <button type="button" class="flex-btn" onclick="reactPost({{ p.id }}, 'flex', this)">Flex (<span class="c">{{ p.flexes }}</span>)</button>
+              {% if current_user and (current_user.is_owner or current_user.user_id == p.author_id) %}
+              <button type="button" class="danger" onclick="deletePost({{ p.id }})">Delete</button>
+              {% endif %}
             </div>
           </div>
           {% endfor %}
@@ -489,7 +502,7 @@ INDEX_HTML = r"""<!doctype html>
       <div id="dmView" class="card hidden">
         <h3 style="margin-top:0;">Direct Messages</h3>
         <div class="row" style="margin-bottom:8px;">
-          <input id="dmPeer" type="text" placeholder="Recipient ID (e.g. BOT_01)" style="max-width:220px;" />
+          <input id="dmPeer" type="text" placeholder="Recipient ID (e.g. {{ owner_id }})" style="max-width:220px;" />
           <input id="dmText" type="text" placeholder="Message..." />
           <button type="button" onclick="sendDm()">Send</button>
         </div>
@@ -500,7 +513,7 @@ INDEX_HTML = r"""<!doctype html>
         <h3 style="margin-top:0;">Coin Shop</h3>
         {% for s in shop_items %}
         <div class="shop-item row" style="justify-content:space-between;">
-          <div><strong>{{ s.name }}</strong> <span class="meta">({{ s.cost }} AdCoins)</span><div class="meta">{{ s.desc }}</div></div>
+          <div><strong>{{ s.name }}</strong> <span class="meta">({{ s.cost }} coins)</span><div class="meta">{{ s.desc }}</div></div>
           <button type="button" onclick="buyItem('{{ s.id }}')">Unlock</button>
         </div>
         {% endfor %}
@@ -509,6 +522,16 @@ INDEX_HTML = r"""<!doctype html>
 
       <div id="pollsView" class="card hidden">
         <h3 style="margin-top:0;">Arena Polls</h3>
+        <div id="ownerPollBox" class="poll-box hidden">
+          <div class="row" style="margin-bottom:6px;">
+            <input id="pollQ" type="text" placeholder="Owner Poll Question..." />
+          </div>
+          <div class="row">
+            <input id="pollA" type="text" placeholder="Option A" style="max-width:190px;" />
+            <input id="pollB" type="text" placeholder="Option B" style="max-width:190px;" />
+            <button type="button" onclick="createPoll()">Create Poll</button>
+          </div>
+        </div>
         {% for pl in polls %}
         <div class="poll-box" data-poll-id="{{ pl.id }}">
           <strong>{{ pl.question }}</strong>
@@ -534,14 +557,10 @@ INDEX_HTML = r"""<!doctype html>
     </section>
 
     <aside>
-      <div class="card">
-        <div class="meta" style="text-align:center;">Permanent Banner · 300×250</div>
-        <div id="permanentBannerSlot" class="ad-box"></div>
-      </div>
-      <div class="card">
-        <h4 style="margin-top:0;">Leaderboard</h4>
+      <div class="card sticky">
+        <h4 style="margin-top:0;">Top Flex Leaderboard</h4>
         {% for l in leaders %}
-        <div class="row" style="justify-content:space-between;padding:5px 0;border-bottom:1px solid rgba(255,255,255,.06);">
+        <div class="row" style="justify-content:space-between;padding:6px 0;border-bottom:1px solid rgba(255,255,255,.06);">
           <span>#{{ loop.index }} <strong>{{ l.username }}</strong> @{{ l.handle }}</span>
           <span>{{ l.flex_score }} flex · {{ l.coins }}c</span>
         </div>
@@ -561,7 +580,7 @@ INDEX_HTML = r"""<!doctype html>
         <span id="authTitle">Enter Arena ID</span>
       </div>
       <div style="display:flex;flex-direction:column;gap:8px;">
-        <input id="loginIdInput" type="text" maxlength="24" placeholder="Arena ID (e.g. STRAIKY_96)" />
+        <input id="loginIdInput" type="text" maxlength="24" placeholder="Arena ID (Owner: {{ owner_id }})" />
         <input id="loginNameInput" type="text" maxlength="28" placeholder="Username (e.g. Amit)" />
         <input id="loginHandleInput" type="text" maxlength="20" placeholder="Handle (e.g. straiky96)" />
       </div>
@@ -570,28 +589,14 @@ INDEX_HTML = r"""<!doctype html>
     </div>
   </div>
 
-  <div id="adOverlay" class="overlay">
-    <div class="box" style="text-align:center;">
-      <h3 style="margin-top:0;">Watch Ad (Time-Based AdCoins)</h3>
-      <div id="adTimer" class="meta">Watched: 0s / 5s</div>
-      <video id="rewardVideoAd" class="ad-video hidden" controls playsinline></video>
-      <div id="rewardAdSlot" class="ad-box" style="margin:10px auto;"></div>
-      <button id="claimBtn" type="button" disabled onclick="claimReward()">Claim AdCoins</button>
-      <button type="button" class="secondary" onclick="closeAdOverlay()">Close</button>
-    </div>
-  </div>
-
   <div id="toast"></div>
 
   <script>
-    const ADSTERRA_KEY = {{ adsterra_key|tojson }};
-    const ADSTERRA_SRC = {{ adsterra_src|tojson }};
-    const VIDEO_AD_URL = {{ video_ad_url|tojson }};
+    const OWNER_ID = {{ owner_id|tojson }};
     const POSTS = {{ posts|tojson }};
     let currentUser = {{ current_user|tojson }};
     let isSwitchingId = false, locked = true, activeRoom = "ALL";
-    let audioCtx = null, masterGain = null, musicTimer = null;
-    let musicOn = false, pausedByAd = false;
+    let audioCtx = null, masterGain = null, musicTimer = null, musicOn = false;
 
     function toast(msg) {
       const el = document.getElementById("toast");
@@ -614,7 +619,7 @@ INDEX_HTML = r"""<!doctype html>
       return audioCtx;
     }
 
-    function playSfx(freq = 520, dur = 0.1) {
+    function playSfx(freq = 540, dur = 0.09) {
       const ctx = ensureAudio();
       if (!ctx || !masterGain) return;
       const now = ctx.currentTime;
@@ -622,9 +627,9 @@ INDEX_HTML = r"""<!doctype html>
       const g = ctx.createGain();
       osc.type = "sine";
       osc.frequency.setValueAtTime(freq, now);
-      osc.frequency.exponentialRampToValueAtTime(freq * 1.18, now + dur);
+      osc.frequency.exponentialRampToValueAtTime(freq * 1.15, now + dur);
       g.gain.setValueAtTime(0.001, now);
-      g.gain.linearRampToValueAtTime(0.18, now + 0.015);
+      g.gain.linearRampToValueAtTime(0.16, now + 0.015);
       g.gain.exponentialRampToValueAtTime(0.0008, now + dur);
       osc.connect(g);
       g.connect(masterGain);
@@ -632,21 +637,20 @@ INDEX_HTML = r"""<!doctype html>
       osc.stop(now + dur + 0.02);
     }
 
-    // Soft lo-fi chord pad + gentle pluck (no harsh beeps)
     const CHORDS = [
-      [130.81, 196.0, 246.94, 293.66], // Cmaj9
-      [110.0,  164.81, 220.0, 261.63], // Am9
-      [87.31,  130.81, 196.0, 220.0],  // Fmaj9
-      [98.0,   146.83, 196.0, 246.94], // G6
+      [130.81, 196.0, 246.94, 293.66],
+      [110.0,  164.81, 220.0, 261.63],
+      [87.31,  130.81, 196.0, 220.0],
+      [98.0,   146.83, 196.0, 246.94],
     ];
 
-    function playPadChord(freqs, dur = 2.3) {
+    function playPadChord(freqs, dur = 2.35) {
       const ctx = ensureAudio();
       if (!ctx || !masterGain) return;
       const now = ctx.currentTime;
       const filter = ctx.createBiquadFilter();
       filter.type = "lowpass";
-      filter.frequency.setValueAtTime(920, now);
+      filter.frequency.setValueAtTime(900, now);
       filter.connect(masterGain);
 
       freqs.forEach((f, idx) => {
@@ -664,8 +668,13 @@ INDEX_HTML = r"""<!doctype html>
       });
     }
 
-    function startMusic() {
-      if (musicTimer) return;
+    function toggleMusic() {
+      musicOn = !musicOn;
+      document.getElementById("musicBtn").textContent = musicOn ? "Music: ON" : "Music: OFF";
+      clearInterval(musicTimer);
+      musicTimer = null;
+      if (!musicOn) return;
+      playSfx(620, 0.08);
       let step = 0;
       playPadChord(CHORDS[0], 2.4);
       step = 1;
@@ -676,49 +685,30 @@ INDEX_HTML = r"""<!doctype html>
       }, 2500);
     }
 
-    function stopMusic() {
-      if (musicTimer) {
-        clearInterval(musicTimer);
-        musicTimer = null;
-      }
-    }
-
-    function updateMusicBtn() {
-      document.getElementById("musicBtn").textContent = musicOn ? "Music: ON" : "Music: OFF";
-    }
-
-    function toggleMusic() {
-      musicOn = !musicOn;
-      pausedByAd = false;
-      if (musicOn) {
-        startMusic();
-        playSfx(620, 0.09);
-      } else {
-        stopMusic();
-      }
-      updateMusicBtn();
-    }
-
     function renderUser() {
       const sw = document.getElementById("switchIdBtn");
+      const pollBox = document.getElementById("ownerPollBox");
       if (currentUser) {
+        const role = currentUser.is_owner ? " [OWNER]" : "";
         const badge = currentUser.equipped_badge && currentUser.equipped_badge !== "Rookie"
-          ? ` [${currentUser.equipped_badge}]` : "";
+          ? ` · ${currentUser.equipped_badge}` : "";
         document.getElementById("userBadge").textContent =
-          `${currentUser.username} @${currentUser.handle} · ${currentUser.user_id}${badge}`;
-        document.getElementById("coinsBadge").textContent = `AdCoins: ${currentUser.coins}`;
+          `${currentUser.username} @${currentUser.handle} · ${currentUser.user_id}${role}${badge}`;
+        document.getElementById("coinsBadge").textContent = `Coins: ${currentUser.coins}`;
         document.getElementById("flexBadge").textContent = `Flex: ${currentUser.flex_score}`;
         sw.classList.remove("hidden");
+        pollBox.classList.toggle("hidden", !currentUser.is_owner);
       } else {
         document.getElementById("userBadge").textContent = "Not Logged In";
-        document.getElementById("coinsBadge").textContent = "AdCoins: 0";
+        document.getElementById("coinsBadge").textContent = "Coins: 0";
         document.getElementById("flexBadge").textContent = "Flex: 0";
         sw.classList.add("hidden");
+        pollBox.classList.add("hidden");
       }
     }
 
     // Strict rule:
-    // - Not logged in / first login => NO X, NO backdrop close, NO Escape close
+    // - First login / logged out => NO X, NO backdrop close, NO Escape close
     // - Logged in + Switch ID => X visible, cancel keeps old session safe
     function openAuthModal(switching = false) {
       if (switching && !currentUser) return;
@@ -748,15 +738,14 @@ INDEX_HTML = r"""<!doctype html>
     });
 
     async function submitLogin() {
-      const payload = {
-        user_id: document.getElementById("loginIdInput").value,
-        username: document.getElementById("loginNameInput").value,
-        handle: document.getElementById("loginHandleInput").value,
-      };
       const res = await fetch("/api/login", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
+        body: JSON.stringify({
+          user_id: document.getElementById("loginIdInput").value,
+          username: document.getElementById("loginNameInput").value,
+          handle: document.getElementById("loginHandleInput").value,
+        }),
       });
       const data = await res.json();
       if (!res.ok || !data.ok) {
@@ -818,6 +807,18 @@ INDEX_HTML = r"""<!doctype html>
       }
       playSfx(640, 0.09);
       location.reload();
+    }
+
+    async function deletePost(id) {
+      if (!currentUser) return openAuthModal(false);
+      const res = await fetch(`/api/posts/${id}`, { method: "DELETE" });
+      const data = await res.json();
+      if (res.ok && data.ok) {
+        playSfx(360, 0.1);
+        location.reload();
+      } else {
+        toast(data.error || "Delete failed");
+      }
     }
 
     async function reactPost(id, kind, btn) {
@@ -895,6 +896,26 @@ INDEX_HTML = r"""<!doctype html>
       playSfx(820, 0.12);
     }
 
+    async function createPoll() {
+      if (!currentUser || !currentUser.is_owner) return toast("Owner only");
+      const res = await fetch("/api/polls", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          question: document.getElementById("pollQ").value,
+          opt_a: document.getElementById("pollA").value,
+          opt_b: document.getElementById("pollB").value,
+        }),
+      });
+      const data = await res.json();
+      if (res.ok && data.ok) {
+        playSfx(720, 0.1);
+        location.reload();
+      } else {
+        toast(data.error || "Poll failed");
+      }
+    }
+
     async function votePoll(pollId, choice, btn) {
       if (!currentUser) return openAuthModal(false);
       const res = await fetch(`/api/polls/${pollId}/vote`, {
@@ -937,106 +958,12 @@ INDEX_HTML = r"""<!doctype html>
         msg.textContent = data.error || "Failed";
       }
     }
-    let adTimer = null, adTargetSec = 5, adWatchedSec = 0;
-
-    function mountAdsterra(targetId) {
-      const host = document.getElementById(targetId);
-      if (!host || host.dataset.mounted === "1") return;
-      host.innerHTML = "";
-      const opt = document.createElement("script");
-      opt.text = `atOptions = {'key':'${ADSTERRA_KEY}','format':'iframe','height':250,'width':300,'params':{}};`;
-      const s = document.createElement("script");
-      s.src = ADSTERRA_SRC;
-      s.async = true;
-      s.setAttribute("data-cfasync", "false");
-      host.appendChild(opt);
-      host.appendChild(s);
-      host.dataset.mounted = "1";
-    }
-
-    function startWatchAd() {
-      if (!currentUser) return openAuthModal(false);
-      if (musicOn) {
-        pausedByAd = true;
-        musicOn = false;
-        stopMusic();
-        updateMusicBtn();
-      }
-
-      adTargetSec = parseInt(document.getElementById("adDurationSelect").value, 10) || 5;
-      adWatchedSec = 0;
-
-      const videoEl = document.getElementById("rewardVideoAd");
-      const slotEl = document.getElementById("rewardAdSlot");
-      if (VIDEO_AD_URL) {
-        videoEl.src = VIDEO_AD_URL;
-        videoEl.classList.remove("hidden");
-        slotEl.classList.add("hidden");
-        videoEl.play().catch(() => {});
-      } else {
-        videoEl.pause();
-        videoEl.removeAttribute("src");
-        videoEl.classList.add("hidden");
-        slotEl.classList.remove("hidden");
-        slotEl.dataset.mounted = "0";
-        mountAdsterra("rewardAdSlot");
-      }
-
-      const btn = document.getElementById("claimBtn");
-      const txt = document.getElementById("adTimer");
-      btn.disabled = true;
-      btn.textContent = "Claim 0 AdCoins";
-      txt.textContent = `Watched: 0s / ${adTargetSec}s`;
-
-      clearInterval(adTimer);
-      adTimer = setInterval(() => {
-        adWatchedSec = Math.min(adTargetSec, adWatchedSec + 1);
-        txt.textContent = `Watched: ${adWatchedSec}s / ${adTargetSec}s`;
-        btn.disabled = false;
-        btn.textContent = `Claim +${adWatchedSec} AdCoins`;
-        if (adWatchedSec >= adTargetSec) clearInterval(adTimer);
-      }, 1000);
-
-      document.getElementById("adOverlay").classList.add("open");
-    }
-
-    function closeAdOverlay() {
-      clearInterval(adTimer);
-      const videoEl = document.getElementById("rewardVideoAd");
-      videoEl.pause();
-      document.getElementById("adOverlay").classList.remove("open");
-      if (pausedByAd && !musicOn) {
-        pausedByAd = false;
-        musicOn = true;
-        startMusic();
-        updateMusicBtn();
-      }
-    }
-
-    async function claimReward() {
-      const sec = Math.max(1, adWatchedSec);
-      const res = await fetch("/api/reward-ad", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ seconds: sec }),
-      });
-      const data = await res.json();
-      if (res.ok && data.ok) {
-        currentUser = data.user;
-        renderUser();
-        playSfx(920, 0.14);
-        toast(`+${data.reward} AdCoins claimed (${data.seconds}s)`);
-      }
-      closeAdOverlay();
-    }
 
     document.addEventListener("DOMContentLoaded", () => {
       document.querySelectorAll("#feedList .post").forEach((el, i) => {
         if (POSTS[i]) el.querySelector(".body").textContent = POSTS[i].content;
       });
       renderUser();
-      updateMusicBtn();
-      mountAdsterra("permanentBannerSlot");
       if (currentUser) loadDms();
       if (!currentUser) openAuthModal(false);
     });
