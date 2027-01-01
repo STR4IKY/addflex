@@ -1,4 +1,3 @@
-import datetime
 import hashlib
 import hmac
 import os
@@ -113,19 +112,6 @@ def init_db():
     )
     cur.execute(
         """
-        CREATE TABLE IF NOT EXISTS auctions (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            title_name TEXT NOT NULL,
-            seller_user_id TEXT NOT NULL,
-            highest_bid INTEGER NOT NULL,
-            highest_bidder_id TEXT DEFAULT '',
-            status TEXT NOT NULL DEFAULT 'open',
-            created_ts INTEGER NOT NULL
-        )
-        """
-    )
-    cur.execute(
-        """
         CREATE TABLE IF NOT EXISTS posts (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             author_user_id TEXT NOT NULL,
@@ -174,14 +160,6 @@ def init_db():
         )
         cur.execute("UPDATE titles SET price = ? WHERE tag_key = ? AND price < ?", (price, key, price))
 
-    if cur.execute("SELECT COUNT(*) FROM auctions").fetchone()[0] == 0:
-        cur.execute(
-            """
-            INSERT INTO auctions (title_name, seller_user_id, highest_bid, highest_bidder_id, status, created_ts)
-            VALUES ('AddKing #1 Crown', 'system', 2500, '', 'open', ?)
-            """,
-            (int(time.time()),),
-        )
     conn.commit()
     conn.close()
 
@@ -228,7 +206,6 @@ def serialize_user(row, is_verified_owner: bool):
         "escrow": row["escrow"],
         "burned": row["burned"],
         "score": row["score"],
-        "room": row["room"] or "",
         "is_owner_handle": owner_h,
         "is_verified_owner": owner_h and is_verified_owner,
     }
@@ -265,12 +242,13 @@ def reaction_counts(conn, target_type: str, target_id: int, current_user_id: str
     return likes, dislikes, mine
 
 
-def build_comment_tree(raw_comments, user_map, conn, current_uid):
+def build_comment_tree(raw_comments, user_map, conn, current_uid, is_verified_owner):
     nodes = {}
     roots = []
     for c in raw_comments:
         cu = user_map.get(c["author_user_id"])
         c_likes, c_dislikes, c_mine = reaction_counts(conn, "comment", c["id"], current_uid)
+        can_edit = bool(current_uid and (current_uid == c["author_user_id"] or is_verified_owner))
         nodes[c["id"]] = {
             "id": c["id"],
             "post_id": c["post_id"],
@@ -281,7 +259,7 @@ def build_comment_tree(raw_comments, user_map, conn, current_uid):
             "is_owner": bool(cu and is_owner_handle_str(cu["handle"])),
             "content": c["content"],
             "edited": c["updated_ts"] > c["created_ts"],
-            "can_edit": current_uid == c["author_user_id"],
+            "can_edit": can_edit,
             "likes": c_likes,
             "dislikes": c_dislikes,
             "my_reaction": c_mine,
@@ -327,19 +305,6 @@ def build_state_payload(session_info):
             }
         )
 
-    auctions = []
-    for a in conn.execute("SELECT * FROM auctions ORDER BY id DESC LIMIT 12").fetchall():
-        bidder = user_map.get(a["highest_bidder_id"])
-        auctions.append(
-            {
-                "id": a["id"],
-                "title_name": a["title_name"],
-                "highest_bid": a["highest_bid"],
-                "highest_bidder_handle": bidder["handle"] if bidder else "",
-                "status": a["status"],
-            }
-        )
-
     non_owner_rows = [
         r for r in conn.execute("SELECT * FROM users ORDER BY score DESC, balance DESC LIMIT 30").fetchall()
         if not is_owner_handle_str(r["handle"])
@@ -351,7 +316,6 @@ def build_state_payload(session_info):
             "active_tag": r["active_tag"] if "active_tag" in r.keys() else "Rookie",
             "score": r["score"],
             "balance": r["balance"],
-            "escrow": r["escrow"],
         }
         for r in non_owner_rows[:20]
     ]
@@ -365,6 +329,7 @@ def build_state_payload(session_info):
             "SELECT * FROM comments WHERE post_id = ? ORDER BY id ASC",
             (po["id"],),
         ).fetchall()
+        can_edit = bool(current_uid and (current_uid == po["author_user_id"] or is_verified_owner))
         posts.append(
             {
                 "id": po["id"],
@@ -376,11 +341,11 @@ def build_state_payload(session_info):
                 "content": po["content"],
                 "image_url": sanitize_image(po["image_url"] if "image_url" in po.keys() else "", False),
                 "edited": po["updated_ts"] > po["created_ts"],
-                "can_edit": current_uid == po["author_user_id"],
+                "can_edit": can_edit,
                 "likes": p_likes,
                 "dislikes": p_dislikes,
                 "my_reaction": p_mine,
-                "comments": build_comment_tree(raw_comments, user_map, conn, current_uid),
+                "comments": build_comment_tree(raw_comments, user_map, conn, current_uid, is_verified_owner),
             }
         )
 
@@ -397,7 +362,6 @@ def build_state_payload(session_info):
         "king_name": king_name,
         "user": serialize_user(user_row, is_verified_owner),
         "titles": titles,
-        "auctions": auctions,
         "leaderboard": leaderboard,
         "posts": posts,
         "ledger": ledger,
@@ -410,7 +374,7 @@ HTML_PAGE = """<!doctype html>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1" />
   <title>AddFlex Arena</title>
-  <link rel="icon" href="/static/logo.png" />
+  <link rel="icon" type="image/png" href="/static/logo.png" />
   <style>
     :root {
       --bg: #070b16;
@@ -456,15 +420,16 @@ HTML_PAGE = """<!doctype html>
     }
     .brand { display: flex; align-items: center; gap: 12px; }
     .logo-pill {
-      background: #ffffff; padding: 6px 12px; border-radius: 12px;
+      background: #0b1224; border: 1px solid rgba(255,255,255,0.2);
+      padding: 6px 12px; border-radius: 12px;
       display: inline-flex; align-items: center; animation: floatGlow 4s ease-in-out infinite;
     }
-    .logo-pill img { height: 38px; width: auto; object-fit: contain; display: block; }
+    .logo-pill img { height: 38px; width: auto; object-fit: contain; display: block; filter: invert(1) contrast(1.2); }
     .avatar {
       width: 36px; height: 36px; border-radius: 10px; object-fit: cover;
-      border: 1px solid rgba(255,255,255,0.28); background: #fff; flex-shrink: 0;
+      border: 1px solid rgba(255,255,255,0.28); background: #0b1224; flex-shrink: 0;
     }
-    .avatar-sm { width: 26px; height: 26px; border-radius: 8px; object-fit: cover; background: #fff; flex-shrink: 0; }
+    .avatar-sm { width: 26px; height: 26px; border-radius: 8px; object-fit: cover; background: #0b1224; flex-shrink: 0; }
     .brand h1 { margin: 0; font-size: 21px; }
     .brand small { color: var(--muted); display: block; font-size: 12px; }
     .badge-owner-3d {
@@ -521,7 +486,7 @@ HTML_PAGE = """<!doctype html>
       background: var(--card2); color: var(--text); border: 1px solid var(--border);
       border-radius: 11px; padding: 10px 12px; font-size: 14px; outline: none; font-family: inherit;
     }
-    .stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-top: 12px; }
+    .stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin-top: 12px; }
     .stat { background: var(--card2); border-radius: 12px; padding: 11px 12px; border: 1px solid var(--border); }
     .stat .k { color: var(--muted); font-size: 12px; }
     .stat .v { font-size: 20px; font-weight: 800; margin-top: 2px; }
@@ -566,7 +531,7 @@ HTML_PAGE = """<!doctype html>
     .mobile-nav button.active { background: var(--card2); color: #fff; }
     @media (max-width: 820px) {
       .grid { grid-template-columns: 1fr; }
-      .stats { grid-template-columns: repeat(2, 1fr); }
+      .stats { grid-template-columns: 1fr; }
       .mobile-nav { display: flex; }
       .tab-panel.hidden-mobile { display: none; }
     }
@@ -595,24 +560,20 @@ HTML_PAGE = """<!doctype html>
           <span id="tagBadgeSlot"></span>
         </div>
         <div class="row">
-          <button class="btn btn-green" onclick="claimDaily()">Daily (+250)</button>
-          <button class="btn btn-orange" onclick="startAdFlow()">Watch Ad</button>
-          <button class="btn" onclick="setRoom('room_1')">Join room_1</button>
-          <button class="btn btn-red" onclick="setRoom('')">Leave Room</button>
+          <button class="btn btn-orange" data-sfx="ad" onclick="startAdFlow()">Watch Ad</button>
         </div>
       </div>
 
       <div class="row" style="margin-top:12px;">
         <input id="logoUrlInp" placeholder="Logo URL or upload image..." style="flex:1;min-width:190px;" />
         <input id="logoFileInp" type="file" accept="image/*" style="max-width:210px;" />
-        <button class="btn btn-ghost btn-sm" onclick="saveLogo()">Save Logo</button>
+        <button class="btn btn-ghost btn-sm" data-sfx="save" onclick="saveLogo()">Save Logo</button>
       </div>
 
       <div class="stats">
         <div class="stat"><div class="k">Balance</div><div class="v" id="stBalance">0</div></div>
-        <div class="stat"><div class="k">Escrow</div><div class="v" id="stEscrow">0</div></div>
         <div class="stat"><div class="k">Burned</div><div class="v" id="stBurned">0</div></div>
-        <div class="stat"><div class="k">Score / Room</div><div class="v" id="stScoreRoom">0 / -</div></div>
+        <div class="stat"><div class="k">Score</div><div class="v" id="stScore">0</div></div>
       </div>
     </section>
 
@@ -638,27 +599,12 @@ HTML_PAGE = """<!doctype html>
       </section>
     </div>
 
-    <section class="card tab-panel" data-tab="market">
-      <h2>Live Auctions</h2>
-      <div class="row" style="margin-bottom:10px;">
-        <input id="auctionTitle" placeholder="New auction title..." style="flex:1;min-width:160px;" />
-        <input id="auctionStart" type="number" value="2000" min="2000" style="width:120px;" />
-        <button class="btn" onclick="createAuction()">Create Auction</button>
-      </div>
-      <div class="table-wrap">
-        <table>
-          <thead><tr><th>Item</th><th>Highest Bid</th><th>Bidder</th><th>Action</th></tr></thead>
-          <tbody id="auctionsBody"><tr><td colspan="4">Loading...</td></tr></tbody>
-        </table>
-      </div>
-    </section>
-
     <section class="card tab-panel" data-tab="feed">
       <h2>Social Arena (Posts, Photos, Edit/Delete, Nested Replies)</h2>
       <div class="row" style="margin-bottom:12px;">
         <input id="postInput" placeholder="Write a post or flex..." style="flex:1;min-width:200px;" />
         <input id="postFileInp" type="file" accept="image/*" style="max-width:210px;" />
-        <button class="btn btn-green" onclick="createPost()">Post</button>
+        <button class="btn btn-green" data-sfx="post" onclick="createPost()">Post</button>
       </div>
       <div id="postsList">Loading...</div>
     </section>
@@ -666,7 +612,7 @@ HTML_PAGE = """<!doctype html>
     <section class="card tab-panel" data-tab="ledger">
       <div class="row" style="justify-content:space-between;margin-bottom:10px;">
         <h2 style="margin:0;">Ledger</h2>
-        <button class="btn btn-ghost btn-sm" id="ledgerToggleBtn" onclick="toggleLedger()">Open Ledger</button>
+        <button class="btn btn-ghost btn-sm" data-sfx="toggle" id="ledgerToggleBtn" onclick="toggleLedger()">Open Ledger</button>
       </div>
       <div id="ledgerContainer" style="display:none;">
         <div class="table-wrap">
@@ -680,10 +626,10 @@ HTML_PAGE = """<!doctype html>
   </div>
 
   <nav class="mobile-nav" aria-label="Mobile Navigation">
-    <button class="active" data-nav="arena" onclick="switchMobileTab('arena')">Arena</button>
-    <button data-nav="market" onclick="switchMobileTab('market')">Market</button>
-    <button data-nav="feed" onclick="switchMobileTab('feed')">Social</button>
-    <button data-nav="ledger" onclick="switchMobileTab('ledger')">Ledger</button>
+    <button class="active" data-nav="arena" data-sfx="nav" onclick="switchMobileTab('arena')">Arena</button>
+    <button data-nav="market" data-sfx="nav" onclick="switchMobileTab('market')">Market</button>
+    <button data-nav="feed" data-sfx="nav" onclick="switchMobileTab('feed')">Social</button>
+    <button data-nav="ledger" data-sfx="nav" onclick="switchMobileTab('ledger')">Ledger</button>
   </nav>
 
   <div class="ad-overlay" id="adOverlay">
@@ -694,7 +640,7 @@ HTML_PAGE = """<!doctype html>
         <span>Real Ad Slot Ready (hidden timer tracking watch duration)</span>
       </div>
       <div class="row" style="justify-content:center;">
-        <button class="btn btn-green" onclick="finishAdFlow()">Done / Close Ad</button>
+        <button class="btn btn-green" data-sfx="coin" onclick="finishAdFlow()">Done / Close Ad</button>
       </div>
     </div>
   </div>
@@ -714,7 +660,7 @@ HTML_PAGE = """<!doctype html>
       <label id="ownerPassLabel" style="display:none;">Owner Secret Key (required for qazwsx6x6)</label>
       <input id="inpOwnerSecret" type="password" placeholder="Enter OWNER_SECRET" style="display:none;" />
       <div class="row" style="margin-top:16px;justify-content:flex-end;">
-        <button class="btn btn-green" onclick="createId()">Enter Arena</button>
+        <button class="btn btn-green" data-sfx="auth" onclick="createId()">Enter Arena</button>
       </div>
     </div>
   </div>
@@ -726,61 +672,109 @@ HTML_PAGE = """<!doctype html>
     let audioCtx = null, bgTimer = null, bgEnabled = false, adPausedBg = false;
     let adStartMs = 0, ledgerOpen = false;
 
-    function playClickSfx(kind = "tap") {
+    function playSfx(kind = "tap") {
       try {
         audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
         if (audioCtx.state === "suspended") audioCtx.resume();
         const now = audioCtx.currentTime;
-        const osc = audioCtx.createOscillator();
-        const gain = audioCtx.createGain();
-        osc.type = kind === "coin" ? "sine" : "triangle";
-        osc.frequency.setValueAtTime(kind === "coin" ? 587.33 : 320, now);
-        osc.frequency.exponentialRampToValueAtTime(kind === "coin" ? 1174.66 : 560, now + 0.09);
-        gain.gain.setValueAtTime(0.065, now);
-        gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.13);
-        osc.connect(gain); gain.connect(audioCtx.destination);
-        osc.start(now); osc.stop(now + 0.14);
+        const patterns = {
+          coin: [[587.33, 0, 0.08, "sine"], [880, 0.06, 0.1, "sine"], [1174.66, 0.12, 0.16, "triangle"]],
+          buy: [[440, 0, 0.07, "square"], [659.25, 0.06, 0.12, "triangle"]],
+          post: [[392, 0, 0.07, "triangle"], [523.25, 0.06, 0.11, "sine"]],
+          edit: [[493.88, 0, 0.06, "triangle"], [440, 0.05, 0.08, "sine"]],
+          delete: [[260, 0, 0.09, "sawtooth"], [150, 0.07, 0.15, "sawtooth"]],
+          like: [[523.25, 0, 0.06, "sine"], [783.99, 0.05, 0.09, "sine"]],
+          dislike: [[311.13, 0, 0.07, "triangle"], [220, 0.06, 0.12, "sawtooth"]],
+          reply: [[659.25, 0, 0.05, "sine"], [783.99, 0.04, 0.08, "sine"]],
+          ad: [[293.66, 0, 0.09, "sawtooth"], [440, 0.08, 0.14, "triangle"]],
+          auth: [[330, 0, 0.08, "triangle"], [440, 0.07, 0.08, "triangle"], [659.25, 0.14, 0.18, "sine"]],
+          music: [[261.63, 0, 0.08, "sine"], [523.25, 0.06, 0.12, "triangle"]],
+          nav: [[420, 0, 0.045, "sine"]],
+          toggle: [[360, 0, 0.05, "triangle"], [480, 0.04, 0.06, "triangle"]],
+          save: [[587.33, 0, 0.06, "triangle"], [783.99, 0.05, 0.1, "sine"]],
+          tap: [[340, 0, 0.05, "triangle"]],
+        };
+        const seq = patterns[kind] || patterns.tap;
+        seq.forEach(([freq, delay, dur, type]) => {
+          const osc = audioCtx.createOscillator();
+          const gain = audioCtx.createGain();
+          osc.type = type;
+          osc.frequency.setValueAtTime(freq, now + delay);
+          gain.gain.setValueAtTime(type === "sawtooth" ? 0.035 : 0.06, now + delay);
+          gain.gain.exponentialRampToValueAtTime(0.0001, now + delay + dur);
+          osc.connect(gain); gain.connect(audioCtx.destination);
+          osc.start(now + delay); osc.stop(now + delay + dur + 0.02);
+        });
       } catch {}
     }
 
     document.addEventListener("click", (e) => {
-      if (e.target.closest("button")) playClickSfx("tap");
+      const btn = e.target.closest("button");
+      if (btn) playSfx(btn.dataset.sfx || "tap");
     });
 
     function startBgSound() {
       if (bgTimer) return;
       try {
         audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
-        const chords = [
-          [220.0, 261.63, 329.63, 440.0],
-          [174.61, 220.0, 261.63, 349.23],
-          [196.0, 246.94, 293.66, 392.0],
-          [220.0, 329.63, 392.0, 493.88],
+        const prog = [
+          [110.0, 220.0, 261.63, 329.63, 440.0],
+          [87.31, 174.61, 220.0, 261.63, 349.23],
+          [98.0, 196.0, 246.94, 293.66, 392.0],
+          [123.47, 246.94, 329.63, 392.0, 493.88],
         ];
         let step = 0;
         bgTimer = setInterval(() => {
           if (!bgEnabled || adPausedBg || !audioCtx) return;
           if (audioCtx.state === "suspended") audioCtx.resume();
           const now = audioCtx.currentTime;
-          const ch = chords[Math.floor(step / 4) % chords.length];
-          const arpFreq = ch[step % ch.length];
-          const bassFreq = ch[0] / 2;
+          const bar = prog[Math.floor(step / 8) % prog.length];
+          const sub = bar[0];
+          const arp = bar[1 + (step % 4)];
 
-          [arpFreq, bassFreq].forEach((freq, i) => {
+          // Warm chord pad every 4 steps
+          if (step % 4 === 0) {
+            [bar[1], bar[2], bar[3]].forEach((f) => {
+              const pad = audioCtx.createOscillator();
+              const pGain = audioCtx.createGain();
+              pad.type = "sine";
+              pad.frequency.setValueAtTime(f, now);
+              pGain.gain.setValueAtTime(0.016, now);
+              pGain.gain.exponentialRampToValueAtTime(0.0002, now + 0.95);
+              pad.connect(pGain); pGain.connect(audioCtx.destination);
+              pad.start(now); pad.stop(now + 1.0);
+            });
+          }
+
+          // Plucky arp + sub bass
+          [[arp, "triangle", 0.032, 0.24], [sub, "sine", 0.045, 0.28]].forEach(([f, t, v, d]) => {
             const osc = audioCtx.createOscillator();
-            const filter = audioCtx.createBiquadFilter();
+            const flt = audioCtx.createBiquadFilter();
             const gain = audioCtx.createGain();
-            osc.type = i === 0 ? "sine" : "triangle";
-            osc.frequency.setValueAtTime(freq, now);
-            filter.type = "lowpass";
-            filter.frequency.setValueAtTime(i === 0 ? 1400 : 420, now);
-            gain.gain.setValueAtTime(i === 0 ? 0.025 : 0.032, now);
-            gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.42);
-            osc.connect(filter); filter.connect(gain); gain.connect(audioCtx.destination);
-            osc.start(now); osc.stop(now + 0.44);
+            osc.type = t;
+            osc.frequency.setValueAtTime(f, now);
+            flt.type = "lowpass";
+            flt.frequency.setValueAtTime(t === "sine" ? 220 : 1800, now);
+            gain.gain.setValueAtTime(v, now);
+            gain.gain.exponentialRampToValueAtTime(0.0001, now + d);
+            osc.connect(flt); flt.connect(gain); gain.connect(audioCtx.destination);
+            osc.start(now); osc.stop(now + d + 0.02);
           });
+
+          // Soft hat tick on off-beats
+          if (step % 2 === 1) {
+            const hat = audioCtx.createOscillator();
+            const hGain = audioCtx.createGain();
+            hat.type = "square";
+            hat.frequency.setValueAtTime(6400, now);
+            hGain.gain.setValueAtTime(0.008, now);
+            hGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.04);
+            hat.connect(hGain); hGain.connect(audioCtx.destination);
+            hat.start(now); hat.stop(now + 0.05);
+          }
+
           step += 1;
-        }, 340);
+        }, 230);
       } catch {}
     }
 
@@ -830,13 +824,13 @@ HTML_PAGE = """<!doctype html>
     function esc(s) { return String(s || "").replace(/[&<>"']/g, m => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[m])); }
 
     function renderHeaderActions(u) {
-      const soundBtn = `<button class="btn btn-ghost" onclick="toggleBgSound()">${bgEnabled ? "Music: ON" : "Music: OFF"}</button>`;
+      const soundBtn = `<button class="btn btn-ghost" data-sfx="music" onclick="toggleBgSound()">${bgEnabled ? "Music: ON" : "Music: OFF"}</button>`;
       if (!u) {
-        document.getElementById("headerActions").innerHTML = soundBtn + `<button class="btn" onclick="modalShow()">Create ID</button>`;
+        document.getElementById("headerActions").innerHTML = soundBtn + `<button class="btn" data-sfx="auth" onclick="modalShow()">Create ID</button>`;
         return;
       }
-      const owner8 = u.is_verified_owner ? `<button class="btn btn-8-3d" title="Owner Secret +500 ADCON" onclick="claimOwner8()">8</button>` : "";
-      const switchBtn = `<button class="btn btn-ghost" onclick="logout()">Switch ID</button>`;
+      const owner8 = u.is_verified_owner ? `<button class="btn btn-8-3d" data-sfx="coin" title="Owner Secret +500 ADCON" onclick="claimOwner8()">8</button>` : "";
+      const switchBtn = `<button class="btn btn-ghost" data-sfx="auth" onclick="logout()">Switch ID</button>`;
       document.getElementById("headerActions").innerHTML = soundBtn + owner8 + switchBtn;
     }
 
@@ -850,16 +844,16 @@ HTML_PAGE = """<!doctype html>
               ${c.edited ? '<small style="color:var(--muted);">(edited)</small>' : ''}
             </div>
             ${c.can_edit ? `<div class="row" style="gap:5px;">
-              <button class="btn btn-ghost btn-sm" onclick="editItem('comment', ${c.id})">Edit</button>
-              <button class="btn btn-red btn-sm" onclick="deleteItem('comment', ${c.id})">Delete</button>
+              <button class="btn btn-ghost btn-sm" data-sfx="edit" onclick="editItem('comment', ${c.id})">Edit</button>
+              <button class="btn btn-red btn-sm" data-sfx="delete" onclick="deleteItem('comment', ${c.id})">Delete</button>
             </div>` : ''}
           </div>
           <div style="margin:5px 0;">${esc(c.content)}</div>
           <div class="row" style="gap:5px;">
-            <button class="btn btn-ghost btn-sm ${c.my_reaction === 'like' ? 'btn-active' : ''}" onclick="reactItem('comment', ${c.id}, 'like')">Like (${c.likes})</button>
-            <button class="btn btn-ghost btn-sm ${c.my_reaction === 'dislike' ? 'btn-active' : ''}" onclick="reactItem('comment', ${c.id}, 'dislike')">Dislike (${c.dislikes})</button>
+            <button class="btn btn-ghost btn-sm ${c.my_reaction === 'like' ? 'btn-active' : ''}" data-sfx="like" onclick="reactItem('comment', ${c.id}, 'like')">Like (${c.likes})</button>
+            <button class="btn btn-ghost btn-sm ${c.my_reaction === 'dislike' ? 'btn-active' : ''}" data-sfx="dislike" onclick="reactItem('comment', ${c.id}, 'dislike')">Dislike (${c.dislikes})</button>
             <input id="r-inp-${c.id}" placeholder="Reply..." style="width:140px;padding:5px 8px;font-size:12px;" />
-            <button class="btn btn-ghost btn-sm" onclick="addComment(${postId}, ${c.id})">Reply</button>
+            <button class="btn btn-ghost btn-sm" data-sfx="reply" onclick="addComment(${postId}, ${c.id})">Reply</button>
           </div>
           <div class="comment-children">${renderComments(c.replies, postId)}</div>
         </div>
@@ -884,9 +878,8 @@ HTML_PAGE = """<!doctype html>
         document.getElementById("kingBadgeSlot").innerHTML = (!u.is_owner_handle && s.king_name && s.king_name === u.display_name) ? `<span class="badge-king">KING #1</span>` : "";
         document.getElementById("tagBadgeSlot").innerHTML = `<span class="badge-tag">${esc(u.active_tag || "Rookie")}</span>`;
         document.getElementById("stBalance").textContent = u.balance;
-        document.getElementById("stEscrow").textContent = u.escrow;
         document.getElementById("stBurned").textContent = u.burned;
-        document.getElementById("stScoreRoom").textContent = `${u.score} / ${u.room || "-"}`;
+        document.getElementById("stScore").textContent = u.score;
       }
       renderHeaderActions(u);
 
@@ -896,18 +889,9 @@ HTML_PAGE = """<!doctype html>
           <td>${t.price}</td>
           <td>${t.copies_sold}/${t.max_copies}</td>
           <td>${t.owner_handle ? (isOwnerH(t.owner_handle) ? '<span class="badge-owner-3d">OWNER</span>' : '@' + esc(t.owner_handle)) : '-'}</td>
-          <td><button class="btn btn-sm" ${t.copies_sold >= t.max_copies ? 'disabled' : ''} onclick="buyTitle('${t.tag_key}')">Buy</button></td>
+          <td><button class="btn btn-sm" data-sfx="buy" ${t.copies_sold >= t.max_copies ? 'disabled' : ''} onclick="buyTitle('${t.tag_key}')">Buy</button></td>
         </tr>
       `).join("") || `<tr><td colspan="5">No titles</td></tr>`;
-
-      document.getElementById("auctionsBody").innerHTML = s.auctions.map(a => `
-        <tr>
-          <td><b>${esc(a.title_name)}</b></td>
-          <td>${a.highest_bid}</td>
-          <td>${a.highest_bidder_handle ? (isOwnerH(a.highest_bidder_handle) ? '<span class="badge-owner-3d">OWNER</span>' : '@' + esc(a.highest_bidder_handle)) : '-'}</td>
-          <td><button class="btn btn-orange btn-sm" onclick="bidAuction(${a.id}, ${a.highest_bid + 250})">+250 Bid</button></td>
-        </tr>
-      `).join("") || `<tr><td colspan="4">No auctions</td></tr>`;
 
       document.getElementById("leaderBody").innerHTML = s.leaderboard.map((p, i) => `
         <tr>
@@ -928,17 +912,17 @@ HTML_PAGE = """<!doctype html>
               ${po.edited ? '<small style="color:var(--muted);">(edited)</small>' : ''}
             </div>
             ${po.can_edit ? `<div class="row" style="gap:6px;">
-              <button class="btn btn-ghost btn-sm" onclick="editItem('post', ${po.id})">Edit</button>
-              <button class="btn btn-red btn-sm" onclick="deleteItem('post', ${po.id})">Delete</button>
+              <button class="btn btn-ghost btn-sm" data-sfx="edit" onclick="editItem('post', ${po.id})">Edit</button>
+              <button class="btn btn-red btn-sm" data-sfx="delete" onclick="deleteItem('post', ${po.id})">Delete</button>
             </div>` : ''}
           </div>
           <div style="margin:8px 0;">${esc(po.content)}</div>
           ${po.image_url ? `<img class="post-img" src="${esc(po.image_url)}" alt="Post image" />` : ''}
           <div class="row" style="gap:6px;margin-top:8px;">
-            <button class="btn btn-ghost btn-sm ${po.my_reaction === 'like' ? 'btn-active' : ''}" onclick="reactItem('post', ${po.id}, 'like')">Like (${po.likes})</button>
-            <button class="btn btn-ghost btn-sm ${po.my_reaction === 'dislike' ? 'btn-active' : ''}" onclick="reactItem('post', ${po.id}, 'dislike')">Dislike (${po.dislikes})</button>
+            <button class="btn btn-ghost btn-sm ${po.my_reaction === 'like' ? 'btn-active' : ''}" data-sfx="like" onclick="reactItem('post', ${po.id}, 'like')">Like (${po.likes})</button>
+            <button class="btn btn-ghost btn-sm ${po.my_reaction === 'dislike' ? 'btn-active' : ''}" data-sfx="dislike" onclick="reactItem('post', ${po.id}, 'dislike')">Dislike (${po.dislikes})</button>
             <input id="c-inp-${po.id}" placeholder="Write comment..." style="flex:1;min-width:140px;padding:6px 10px;" />
-            <button class="btn btn-sm" onclick="addComment(${po.id}, null)">Comment</button>
+            <button class="btn btn-sm" data-sfx="reply" onclick="addComment(${po.id}, null)">Comment</button>
           </div>
           ${renderComments(po.comments, po.id)}
         </div>
@@ -974,7 +958,7 @@ HTML_PAGE = """<!doctype html>
       adPausedBg = false;
       try {
         const data = await api("/api/ad", { method: "POST", body: JSON.stringify({ seconds: elapsedSec }) });
-        playClickSfx("coin");
+        playSfx("coin");
         renderState(data);
         toast(`Ad reward: +${elapsedSec} ADCON`);
       } catch (err) { toast(err.message, true); }
@@ -1004,7 +988,6 @@ HTML_PAGE = """<!doctype html>
           logo_url: document.getElementById("inpLogo").value.trim() || "/static/logo.png",
           owner_secret: document.getElementById("inpOwnerSecret").value,
         };
-        playClickSfx("coin");
         renderState(await api("/api/create-id", { method: "POST", body: JSON.stringify(body) }));
         toast("Arena ready.");
       } catch (err) { toast(err.message, true); }
@@ -1067,20 +1050,8 @@ HTML_PAGE = """<!doctype html>
     }
 
     async function logout() { await api("/api/logout", { method: "POST" }); loadState(); }
-    async function claimOwner8() { try { playClickSfx("coin"); renderState(await api("/api/owner/claim-8", { method: "POST" })); toast("Owner +500 ADCON."); } catch (e) { toast(e.message, true); } }
-    async function claimDaily() { try { playClickSfx("coin"); renderState(await api("/api/daily", { method: "POST" })); toast("Daily +250 ADCON."); } catch (e) { toast(e.message, true); } }
-    async function setRoom(room) { try { renderState(await api("/api/room", { method: "POST", body: JSON.stringify({ room }) })); } catch (e) { toast(e.message, true); } }
-    async function buyTitle(tag_key) { try { playClickSfx("coin"); renderState(await api("/api/titles/buy", { method: "POST", body: JSON.stringify({ tag_key }) })); toast("Title purchased."); } catch (e) { toast(e.message, true); } }
-    async function createAuction() {
-      try {
-        const title_name = document.getElementById("auctionTitle").value.trim();
-        const start_bid = Math.max(2000, Number(document.getElementById("auctionStart").value || 2000));
-        renderState(await api("/api/auctions/create", { method: "POST", body: JSON.stringify({ title_name, start_bid }) }));
-        document.getElementById("auctionTitle").value = "";
-        toast("Auction created.");
-      } catch (e) { toast(e.message, true); }
-    }
-    async function bidAuction(auction_id, bid) { try { renderState(await api("/api/auctions/bid", { method: "POST", body: JSON.stringify({ auction_id, bid }) })); toast("Bid placed."); } catch (e) { toast(e.message, true); } }
+    async function claimOwner8() { try { renderState(await api("/api/owner/claim-8", { method: "POST" })); toast("Owner +500 ADCON."); } catch (e) { toast(e.message, true); } }
+    async function buyTitle(tag_key) { try { renderState(await api("/api/titles/buy", { method: "POST", body: JSON.stringify({ tag_key }) })); toast("Title purchased."); } catch (e) { toast(e.message, true); } }
 
     loadState();
   </script>
@@ -1191,26 +1162,6 @@ def api_owner_claim_8():
     return jsonify(build_state_payload(sess))
 
 
-@app.route("/api/daily", methods=["POST"])
-def api_daily():
-    sess = get_session()
-    if not sess:
-        return jsonify({"ok": False, "error": "Create ID first."}), 401
-    user_id, _ = sess
-    today = datetime.date.today().isoformat()
-    conn = get_db()
-    row = conn.execute("SELECT * FROM users WHERE user_id = ?", (user_id,)).fetchone()
-    if row["last_daily_day"] == today:
-        conn.close()
-        return jsonify({"ok": False, "error": "Daily bonus already claimed today."}), 400
-    new_bal = row["balance"] + 250
-    conn.execute("UPDATE users SET balance = ?, last_daily_day = ? WHERE user_id = ?", (new_bal, today, user_id))
-    add_ledger(conn, user_id, "daily", 250, new_bal, row["escrow"], row["burned"], f"Daily bonus ({today})")
-    conn.commit()
-    conn.close()
-    return jsonify(build_state_payload(sess))
-
-
 @app.route("/api/ad", methods=["POST"])
 def api_ad():
     sess = get_session()
@@ -1228,20 +1179,6 @@ def api_ad():
     new_score = row["score"] + seconds
     conn.execute("UPDATE users SET balance = ?, score = ?, last_ad_ts = ? WHERE user_id = ?", (new_bal, new_score, now, user_id))
     add_ledger(conn, user_id, "ad", seconds, new_bal, row["escrow"], row["burned"], f"Ad watched ({seconds}s)")
-    conn.commit()
-    conn.close()
-    return jsonify(build_state_payload(sess))
-
-
-@app.route("/api/room", methods=["POST"])
-def api_room():
-    sess = get_session()
-    if not sess:
-        return jsonify({"ok": False, "error": "Create ID first."}), 401
-    user_id, _ = sess
-    room = ((request.get_json(silent=True) or {}).get("room") or "").strip()[:32]
-    conn = get_db()
-    conn.execute("UPDATE users SET room = ? WHERE user_id = ?", (room, user_id))
     conn.commit()
     conn.close()
     return jsonify(build_state_payload(sess))
@@ -1276,67 +1213,6 @@ def api_buy_title():
     )
     conn.execute("UPDATE titles SET copies_sold = copies_sold + 1, owner_user_id = ? WHERE tag_key = ?", (user_id, tag_key))
     add_ledger(conn, user_id, "title_buy", -price, new_bal, user["escrow"], new_burned, f"Bought {title['tag_name']}")
-    conn.commit()
-    conn.close()
-    return jsonify(build_state_payload(sess))
-
-
-@app.route("/api/auctions/create", methods=["POST"])
-def api_auction_create():
-    sess = get_session()
-    if not sess:
-        return jsonify({"ok": False, "error": "Create ID first."}), 401
-    user_id, _ = sess
-    data = request.get_json(silent=True) or {}
-    title_name = (data.get("title_name") or "").strip()[:60]
-    start_bid = max(2000, int(data.get("start_bid") or 2000))
-    if not title_name:
-        return jsonify({"ok": False, "error": "Auction title is required."}), 400
-    conn = get_db()
-    conn.execute(
-        "INSERT INTO auctions (title_name, seller_user_id, highest_bid, highest_bidder_id, status, created_ts) VALUES (?, ?, ?, '', 'open', ?)",
-        (title_name, user_id, start_bid, int(time.time())),
-    )
-    conn.commit()
-    conn.close()
-    return jsonify(build_state_payload(sess))
-
-
-@app.route("/api/auctions/bid", methods=["POST"])
-def api_auction_bid():
-    sess = get_session()
-    if not sess:
-        return jsonify({"ok": False, "error": "Create ID first."}), 401
-    user_id, _ = sess
-    data = request.get_json(silent=True) or {}
-    auction_id = int(data.get("auction_id") or 0)
-    bid = int(data.get("bid") or 0)
-    conn = get_db()
-    au = conn.execute("SELECT * FROM auctions WHERE id = ?", (auction_id,)).fetchone()
-    user = conn.execute("SELECT * FROM users WHERE user_id = ?", (user_id,)).fetchone()
-    if not au or au["status"] != "open":
-        conn.close()
-        return jsonify({"ok": False, "error": "Auction is closed."}), 404
-    if bid <= au["highest_bid"]:
-        conn.close()
-        return jsonify({"ok": False, "error": "Bid must be higher than current bid."}), 400
-    if user["balance"] < bid:
-        conn.close()
-        return jsonify({"ok": False, "error": "Insufficient balance."}), 400
-
-    if au["highest_bidder_id"] and au["highest_bidder_id"] != "system":
-        prev = conn.execute("SELECT * FROM users WHERE user_id = ?", (au["highest_bidder_id"],)).fetchone()
-        if prev:
-            prev_bal = prev["balance"] + au["highest_bid"]
-            prev_esc = max(0, prev["escrow"] - au["highest_bid"])
-            conn.execute("UPDATE users SET balance = ?, escrow = ? WHERE user_id = ?", (prev_bal, prev_esc, prev["user_id"]))
-            add_ledger(conn, prev["user_id"], "bid_refund", au["highest_bid"], prev_bal, prev_esc, prev["burned"], f"Refund #{auction_id}")
-
-    new_bal = user["balance"] - bid
-    new_esc = user["escrow"] + bid
-    conn.execute("UPDATE users SET balance = ?, escrow = ? WHERE user_id = ?", (new_bal, new_esc, user_id))
-    conn.execute("UPDATE auctions SET highest_bid = ?, highest_bidder_id = ? WHERE id = ?", (bid, user_id, auction_id))
-    add_ledger(conn, user_id, "bid_escrow", -bid, new_bal, new_esc, user["burned"], f"Bid #{auction_id}")
     conn.commit()
     conn.close()
     return jsonify(build_state_payload(sess))
@@ -1390,7 +1266,7 @@ def api_social_edit():
     sess = get_session()
     if not sess:
         return jsonify({"ok": False, "error": "Create ID first."}), 401
-    user_id, _ = sess
+    user_id, is_verified_owner = sess
     data = request.get_json(silent=True) or {}
     kind = data.get("kind")
     item_id = int(data.get("id") or 0)
@@ -1400,7 +1276,7 @@ def api_social_edit():
     table = "posts" if kind == "post" else "comments"
     conn = get_db()
     row = conn.execute(f"SELECT * FROM {table} WHERE id = ?", (item_id,)).fetchone()
-    if not row or row["author_user_id"] != user_id:
+    if not row or (row["author_user_id"] != user_id and not is_verified_owner):
         conn.close()
         return jsonify({"ok": False, "error": "You can only edit your own item."}), 403
     conn.execute(f"UPDATE {table} SET content = ?, updated_ts = ? WHERE id = ?", (content, int(time.time()), item_id))
@@ -1414,21 +1290,21 @@ def api_social_delete():
     sess = get_session()
     if not sess:
         return jsonify({"ok": False, "error": "Create ID first."}), 401
-    user_id, _ = sess
+    user_id, is_verified_owner = sess
     data = request.get_json(silent=True) or {}
     kind = data.get("kind")
     item_id = int(data.get("id") or 0)
     conn = get_db()
     if kind == "post":
         row = conn.execute("SELECT * FROM posts WHERE id = ?", (item_id,)).fetchone()
-        if not row or row["author_user_id"] != user_id:
+        if not row or (row["author_user_id"] != user_id and not is_verified_owner):
             conn.close()
             return jsonify({"ok": False, "error": "You can only delete your own post."}), 403
         conn.execute("DELETE FROM comments WHERE post_id = ?", (item_id,))
         conn.execute("DELETE FROM posts WHERE id = ?", (item_id,))
     else:
         row = conn.execute("SELECT * FROM comments WHERE id = ?", (item_id,)).fetchone()
-        if not row or row["author_user_id"] != user_id:
+        if not row or (row["author_user_id"] != user_id and not is_verified_owner):
             conn.close()
             return jsonify({"ok": False, "error": "You can only delete your own comment."}), 403
         conn.execute("DELETE FROM comments WHERE parent_comment_id = ?", (item_id,))
