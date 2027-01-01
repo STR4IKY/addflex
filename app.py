@@ -1429,11 +1429,19 @@ def api_social_react():
 
 
 @app.errorhandler(404)
+
 def handle_404(e):
     if request.path.startswith("/api/"):
         return jsonify({"ok": False, "error": "Endpoint not found."}), 404
-    return render_template_string(HTML_PAGE, season=SEASON_NAME, owner_handle=OWNER_HANDLE), 404
+    return render_template_string(
+        HTML_PAGE,
+        season=SEASON_NAME,
+        owner_handle=OWNER_HANDLE,
+        adsterra_key=ADSTERRA_KEY,
+        adsterra_src=ADSTERRA_SRC,
+    ), 404
 
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)), debug=False)
+   
