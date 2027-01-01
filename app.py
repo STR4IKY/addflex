@@ -132,11 +132,14 @@ def init_db():
             parent_comment_id INTEGER,
             author_user_id TEXT NOT NULL,
             content TEXT NOT NULL,
+            image_url TEXT DEFAULT '',
             created_ts INTEGER NOT NULL,
             updated_ts INTEGER NOT NULL
         )
         """
     )
+    ensure_column(conn, "comments", "image_url", "TEXT DEFAULT ''")
+
     cur.execute(
         """
         CREATE TABLE IF NOT EXISTS reactions (
@@ -258,6 +261,7 @@ def build_comment_tree(raw_comments, user_map, conn, current_uid, is_verified_ow
             "author_logo": sanitize_image(cu["logo_url"] if cu else "/static/logo.png", True),
             "is_owner": bool(cu and is_owner_handle_str(cu["handle"])),
             "content": c["content"],
+            "image_url": sanitize_image(c["image_url"] if "image_url" in c.keys() else "", False),
             "edited": c["updated_ts"] > c["created_ts"],
             "can_edit": can_edit,
             "likes": c_likes,
@@ -374,7 +378,8 @@ HTML_PAGE = """<!doctype html>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1" />
   <title>AddFlex Arena</title>
-  <link rel="icon" type="image/png" href="/static/logo.png" />
+  <link rel="icon" type="image/png" sizes="32x32" href="/static/logo.png?v=4" />
+  <link rel="shortcut icon" href="/static/logo.png?v=4" />
   <style>
     :root {
       --bg: #070b16;
@@ -424,7 +429,7 @@ HTML_PAGE = """<!doctype html>
       padding: 6px 12px; border-radius: 12px;
       display: inline-flex; align-items: center; animation: floatGlow 4s ease-in-out infinite;
     }
-    .logo-pill img { height: 38px; width: auto; object-fit: contain; display: block; filter: invert(1) contrast(1.2); }
+    .logo-pill img { height: 38px; width: auto; object-fit: contain; display: block; }
     .avatar {
       width: 36px; height: 36px; border-radius: 10px; object-fit: cover;
       border: 1px solid rgba(255,255,255,0.28); background: #0b1224; flex-shrink: 0;
@@ -496,6 +501,7 @@ HTML_PAGE = """<!doctype html>
     th { color: var(--muted); font-size: 12px; }
     .post-box { background: var(--card2); border: 1px solid var(--border); border-radius: 14px; padding: 12px; margin-bottom: 12px; }
     .post-img { margin-top: 8px; max-height: 320px; max-width: 100%; border-radius: 12px; object-fit: cover; display: block; }
+    .reply-img { margin-top: 6px; max-height: 220px; max-width: 100%; border-radius: 10px; object-fit: cover; display: block; }
     .comment-node { margin-top: 8px; padding: 8px 10px; border-left: 2px solid #3b82f6; background: rgba(15,23,42,0.58); border-radius: 8px; }
     .comment-children { margin-left: 14px; }
     .ad-overlay, .modal-backdrop {
@@ -541,7 +547,7 @@ HTML_PAGE = """<!doctype html>
   <div class="wrap">
     <header>
       <div class="brand">
-        <div class="logo-pill"><img src="/static/logo.png" alt="AddFlex Logo" /></div>
+        <div class="logo-pill"><img src="/static/logo.png?v=4" alt="AddFlex Logo" /></div>
         <div>
           <h1>AddFlex Arena</h1>
           <small>ADCON &bull; Real Ad Reward &bull; Min Tag 2000 &bull; {{ season }}</small>
@@ -553,7 +559,7 @@ HTML_PAGE = """<!doctype html>
     <section class="card tab-panel" data-tab="arena" id="profileCard">
       <div class="row" style="justify-content:space-between;">
         <div class="row">
-          <img id="userLogoImg" class="avatar" src="/static/logo.png" alt="ID Logo" />
+          <img id="userLogoImg" class="avatar" src="/static/logo.png?v=4" alt="ID Logo" />
           <div id="identityDisplay" style="font-size:18px;font-weight:800;">Not signed in</div>
           <span id="ownerBadgeSlot"></span>
           <span id="kingBadgeSlot"></span>
@@ -600,7 +606,7 @@ HTML_PAGE = """<!doctype html>
     </div>
 
     <section class="card tab-panel" data-tab="feed">
-      <h2>Social Arena (Posts, Photos, Edit/Delete, Nested Replies)</h2>
+      <h2>Social Arena (Posts, Photos, Edit/Delete, Nested Text &amp; Image Replies)</h2>
       <div class="row" style="margin-bottom:12px;">
         <input id="postInput" placeholder="Write a post or flex..." style="flex:1;min-width:200px;" />
         <input id="postFileInp" type="file" accept="image/*" style="max-width:210px;" />
@@ -656,7 +662,7 @@ HTML_PAGE = """<!doctype html>
       <label>Handle</label>
       <input id="inpHandle" placeholder="your_handle" />
       <label>Logo URL (optional)</label>
-      <input id="inpLogo" placeholder="/static/logo.png" />
+      <input id="inpLogo" placeholder="/static/logo.png?v=4" />
       <label id="ownerPassLabel" style="display:none;">Owner Secret Key (required for qazwsx6x6)</label>
       <input id="inpOwnerSecret" type="password" placeholder="Enter OWNER_SECRET" style="display:none;" />
       <div class="row" style="margin-top:16px;justify-content:flex-end;">
@@ -732,7 +738,6 @@ HTML_PAGE = """<!doctype html>
           const sub = bar[0];
           const arp = bar[1 + (step % 4)];
 
-          // Warm chord pad every 4 steps
           if (step % 4 === 0) {
             [bar[1], bar[2], bar[3]].forEach((f) => {
               const pad = audioCtx.createOscillator();
@@ -746,7 +751,6 @@ HTML_PAGE = """<!doctype html>
             });
           }
 
-          // Plucky arp + sub bass
           [[arp, "triangle", 0.032, 0.24], [sub, "sine", 0.045, 0.28]].forEach(([f, t, v, d]) => {
             const osc = audioCtx.createOscillator();
             const flt = audioCtx.createBiquadFilter();
@@ -761,7 +765,6 @@ HTML_PAGE = """<!doctype html>
             osc.start(now); osc.stop(now + d + 0.02);
           });
 
-          // Soft hat tick on off-beats
           if (step % 2 === 1) {
             const hat = audioCtx.createOscillator();
             const hGain = audioCtx.createGain();
@@ -849,10 +852,12 @@ HTML_PAGE = """<!doctype html>
             </div>` : ''}
           </div>
           <div style="margin:5px 0;">${esc(c.content)}</div>
-          <div class="row" style="gap:5px;">
+          ${c.image_url ? `<img class="reply-img" src="${esc(c.image_url)}" alt="Reply image" />` : ''}
+          <div class="row" style="gap:5px;margin-top:6px;">
             <button class="btn btn-ghost btn-sm ${c.my_reaction === 'like' ? 'btn-active' : ''}" data-sfx="like" onclick="reactItem('comment', ${c.id}, 'like')">Like (${c.likes})</button>
             <button class="btn btn-ghost btn-sm ${c.my_reaction === 'dislike' ? 'btn-active' : ''}" data-sfx="dislike" onclick="reactItem('comment', ${c.id}, 'dislike')">Dislike (${c.dislikes})</button>
-            <input id="r-inp-${c.id}" placeholder="Reply..." style="width:140px;padding:5px 8px;font-size:12px;" />
+            <input id="r-inp-${c.id}" placeholder="Reply text or image..." style="width:155px;padding:5px 8px;font-size:12px;" />
+            <input id="r-file-${c.id}" type="file" accept="image/*" style="max-width:150px;font-size:11px;" />
             <button class="btn btn-ghost btn-sm" data-sfx="reply" onclick="addComment(${postId}, ${c.id})">Reply</button>
           </div>
           <div class="comment-children">${renderComments(c.replies, postId)}</div>
@@ -872,7 +877,7 @@ HTML_PAGE = """<!doctype html>
         document.getElementById("tagBadgeSlot").innerHTML = "";
       } else {
         modal.style.display = "none";
-        document.getElementById("userLogoImg").src = u.logo_url || "/static/logo.png";
+        document.getElementById("userLogoImg").src = u.logo_url || "/static/logo.png?v=4";
         document.getElementById("identityDisplay").textContent = isOwnerH(u.handle) ? ("@" + u.handle) : `${u.display_name || u.user_id} (@${u.handle})`;
         document.getElementById("ownerBadgeSlot").innerHTML = u.is_owner_handle ? `<span class="badge-owner-3d">OWNER</span>` : "";
         document.getElementById("kingBadgeSlot").innerHTML = (!u.is_owner_handle && s.king_name && s.king_name === u.display_name) ? `<span class="badge-king">KING #1</span>` : "";
@@ -921,7 +926,8 @@ HTML_PAGE = """<!doctype html>
           <div class="row" style="gap:6px;margin-top:8px;">
             <button class="btn btn-ghost btn-sm ${po.my_reaction === 'like' ? 'btn-active' : ''}" data-sfx="like" onclick="reactItem('post', ${po.id}, 'like')">Like (${po.likes})</button>
             <button class="btn btn-ghost btn-sm ${po.my_reaction === 'dislike' ? 'btn-active' : ''}" data-sfx="dislike" onclick="reactItem('post', ${po.id}, 'dislike')">Dislike (${po.dislikes})</button>
-            <input id="c-inp-${po.id}" placeholder="Write comment..." style="flex:1;min-width:140px;padding:6px 10px;" />
+            <input id="c-inp-${po.id}" placeholder="Comment text or image..." style="flex:1;min-width:140px;padding:6px 10px;" />
+            <input id="c-file-${po.id}" type="file" accept="image/*" style="max-width:155px;font-size:12px;" />
             <button class="btn btn-sm" data-sfx="reply" onclick="addComment(${po.id}, null)">Comment</button>
           </div>
           ${renderComments(po.comments, po.id)}
@@ -985,7 +991,7 @@ HTML_PAGE = """<!doctype html>
           user_id: document.getElementById("inpUserId").value.trim(),
           display_name: document.getElementById("inpName").value.trim(),
           handle: document.getElementById("inpHandle").value.trim(),
-          logo_url: document.getElementById("inpLogo").value.trim() || "/static/logo.png",
+          logo_url: document.getElementById("inpLogo").value.trim() || "/static/logo.png?v=4",
           owner_secret: document.getElementById("inpOwnerSecret").value,
         };
         renderState(await api("/api/create-id", { method: "POST", body: JSON.stringify(body) }));
@@ -1019,9 +1025,17 @@ HTML_PAGE = """<!doctype html>
     async function addComment(post_id, parent_comment_id) {
       try {
         const inp = document.getElementById(parent_comment_id ? `r-inp-${parent_comment_id}` : `c-inp-${post_id}`);
+        const fileInp = document.getElementById(parent_comment_id ? `r-file-${parent_comment_id}` : `c-file-${post_id}`);
         const content = (inp?.value || "").trim();
-        if (!content) return;
-        renderState(await api("/api/comments", { method: "POST", body: JSON.stringify({ post_id, parent_comment_id, content }) }));
+        const file = fileInp?.files?.[0];
+        const image_url = file ? await fileToDataUrl(file, 350 * 1024) : "";
+        if (!content && !image_url) return;
+        renderState(await api("/api/comments", {
+          method: "POST",
+          body: JSON.stringify({ post_id, parent_comment_id, content: content || "Image", image_url }),
+        }));
+        if (inp) inp.value = "";
+        if (fileInp) fileInp.value = "";
         toast(parent_comment_id ? "Reply posted." : "Comment posted.");
       } catch (err) { toast(err.message, true); }
     }
@@ -1248,13 +1262,14 @@ def api_create_comment():
     parent_id = data.get("parent_comment_id")
     parent_id = int(parent_id) if parent_id else None
     content = (data.get("content") or "").strip()[:400]
-    if not content:
-        return jsonify({"ok": False, "error": "Comment cannot be empty."}), 400
+    image_url = sanitize_image(data.get("image_url") or "", False)
+    if not content and not image_url:
+        return jsonify({"ok": False, "error": "Reply cannot be empty."}), 400
     now = int(time.time())
     conn = get_db()
     conn.execute(
-        "INSERT INTO comments (post_id, parent_comment_id, author_user_id, content, created_ts, updated_ts) VALUES (?, ?, ?, ?, ?, ?)",
-        (post_id, parent_id, user_id, content, now, now),
+        "INSERT INTO comments (post_id, parent_comment_id, author_user_id, content, image_url, created_ts, updated_ts) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (post_id, parent_id, user_id, content or ("Image reply" if parent_id else "Image"), image_url, now, now),
     )
     conn.commit()
     conn.close()
