@@ -9,12 +9,13 @@ COOKIE_NAME = "addflex_uid"
 
 ADSTERRA_KEY = "ef4e571dc070cd45e21024024e9113df"
 ADSTERRA_SRC = "https://bauval.org/22/ef4e571dc070cd45e21024024e9113df"
+VIDEO_AD_URL = os.environ.get("ADDFLEX_VIDEO_AD_URL", "").strip()
 
 ROOMS = ["General", "Flex Zone", "Gaming", "Squad", "Clips"]
 SHOP_ITEMS = [
-    {"id": "neon_tag", "name": "Neon Tag", "cost": 50, "desc": "Profile ke saath neon flex badge"},
-    {"id": "vip_frame", "name": "VIP Frame", "cost": 120, "desc": "Posts mein glow border"},
-    {"id": "boost_x2", "name": "Flex Boost", "cost": 200, "desc": "Extra flex status unlock"},
+    {"id": "neon_tag", "name": "Neon Tag", "cost": 40, "desc": "Profile ke saath neon flex badge"},
+    {"id": "vip_frame", "name": "VIP Frame", "cost": 90, "desc": "Arena posts mein glow border"},
+    {"id": "arena_crown", "name": "Arena Crown", "cost": 160, "desc": "Top flex status unlock"},
 ]
 
 
@@ -30,6 +31,8 @@ def init_db():
             """
             CREATE TABLE IF NOT EXISTS users (
                 user_id TEXT PRIMARY KEY,
+                username TEXT NOT NULL DEFAULT 'Player',
+                handle TEXT NOT NULL DEFAULT 'player',
                 coins INTEGER NOT NULL DEFAULT 50,
                 ads_watched INTEGER NOT NULL DEFAULT 0,
                 flex_score INTEGER NOT NULL DEFAULT 0,
@@ -43,6 +46,8 @@ def init_db():
             CREATE TABLE IF NOT EXISTS posts (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 author_id TEXT NOT NULL,
+                author_name TEXT NOT NULL,
+                author_handle TEXT NOT NULL,
                 room TEXT NOT NULL DEFAULT 'General',
                 content TEXT NOT NULL,
                 likes INTEGER NOT NULL DEFAULT 0,
@@ -66,6 +71,7 @@ def init_db():
             CREATE TABLE IF NOT EXISTS dms (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 sender_id TEXT NOT NULL,
+                sender_handle TEXT NOT NULL,
                 recipient_id TEXT NOT NULL,
                 content TEXT NOT NULL,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
@@ -78,7 +84,6 @@ def init_db():
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 user_id TEXT NOT NULL,
                 message TEXT NOT NULL,
-                is_read INTEGER NOT NULL DEFAULT 0,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
             """
@@ -107,8 +112,11 @@ def init_db():
         )
         if conn.execute("SELECT COUNT(*) AS c FROM posts").fetchone()["c"] == 0:
             conn.execute(
-                "INSERT INTO posts (author_id, room, content, flexes) VALUES (?, ?, ?, ?)",
-                ("ARENA_BOT", "General", "AddFlex Arena Part A live hai — permanent 300x250 banner aur Watch Ad ready.", 5),
+                """
+                INSERT INTO posts (author_id, author_name, author_handle, room, content, flexes)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                ("BOT_01", "Arena Bot", "arenabot", "General", "AddFlex Arena live hai — ID, Username aur @Handle sab active hain.", 5),
             )
         if conn.execute("SELECT COUNT(*) AS c FROM polls").fetchone()["c"] == 0:
             conn.execute(
@@ -125,15 +133,24 @@ def clean_id(raw):
     return uid if 3 <= len(uid) <= 24 else None
 
 
+def clean_handle(raw, fallback_id):
+    base = "".join(ch for ch in str(raw or "").strip().lower().lstrip("@") if ch.isalnum() or ch in "_")
+    if len(base) < 2:
+        base = fallback_id.lower().replace("-", "_")
+    return base[:20]
+
+
+def clean_username(raw, fallback_handle):
+    name = " ".join(str(raw or "").strip().split())
+    return (name[:28] if len(name) >= 2 else fallback_handle.replace("_", " ").title())
+
+
 def get_current_user():
     uid = (request.cookies.get(COOKIE_NAME) or "").strip()
     if not uid:
         return None
     with get_db() as conn:
-        row = conn.execute(
-            "SELECT user_id, coins, ads_watched, flex_score, equipped_badge, bio FROM users WHERE user_id = ?",
-            (uid,),
-        ).fetchone()
+        row = conn.execute("SELECT * FROM users WHERE user_id = ?", (uid,)).fetchone()
         return dict(row) if row else None
 
 
@@ -168,6 +185,7 @@ def index():
         shop_items=SHOP_ITEMS,
         adsterra_key=ADSTERRA_KEY,
         adsterra_src=ADSTERRA_SRC,
+        video_ad_url=VIDEO_AD_URL,
     )
 
 
@@ -180,16 +198,28 @@ def api_session():
 @app.route("/api/login", methods=["POST"])
 def api_login():
     data = request.get_json(silent=True) or {}
-    user_id = clean_id(data.get("user_id"))
-    if not user_id:
+    uid = clean_id(data.get("user_id"))
+    if not uid:
         return jsonify({"ok": False, "error": "ID 3-24 chars (A-Z, 0-9, _, -) ki honi chahiye."}), 400
+    handle = clean_handle(data.get("handle"), uid)
+    username = clean_username(data.get("username"), handle)
     with get_db() as conn:
-        conn.execute("INSERT OR IGNORE INTO users (user_id) VALUES (?)", (user_id,))
-        push_notif(conn, user_id, f"Welcome @{user_id}! Arena session active.")
-        user = dict(conn.execute("SELECT * FROM users WHERE user_id = ?", (user_id,)).fetchone())
+        existing = conn.execute("SELECT * FROM users WHERE user_id = ?", (uid,)).fetchone()
+        if existing:
+            conn.execute(
+                "UPDATE users SET username = ?, handle = ? WHERE user_id = ?",
+                (username, handle, uid),
+            )
+        else:
+            conn.execute(
+                "INSERT INTO users (user_id, username, handle) VALUES (?, ?, ?)",
+                (uid, username, handle),
+            )
+            push_notif(conn, uid, f"Welcome {username} (@{handle})! Arena ID {uid} ready.")
+        user = dict(conn.execute("SELECT * FROM users WHERE user_id = ?", (uid,)).fetchone())
     resp = make_response(jsonify({"ok": True, "user": user}))
     is_https = request.is_secure or request.headers.get("X-Forwarded-Proto", "").lower() == "https"
-    resp.set_cookie(COOKIE_NAME, user_id, httponly=True, samesite="Lax", secure=is_https, max_age=60 * 60 * 24 * 30)
+    resp.set_cookie(COOKIE_NAME, uid, httponly=True, samesite="Lax", secure=is_https, max_age=60 * 60 * 24 * 30)
     return resp
 
 
@@ -198,9 +228,15 @@ def api_profile():
     user = get_current_user()
     if not user:
         return jsonify({"ok": False, "error": "Login required."}), 401
-    bio = str((request.get_json(silent=True) or {}).get("bio", "")).strip()[:140]
+    data = request.get_json(silent=True) or {}
+    handle = clean_handle(data.get("handle", user["handle"]), user["user_id"])
+    username = clean_username(data.get("username", user["username"]), handle)
+    bio = str(data.get("bio", user["bio"])).strip()[:140]
     with get_db() as conn:
-        conn.execute("UPDATE users SET bio = ? WHERE user_id = ?", (bio, user["user_id"]))
+        conn.execute(
+            "UPDATE users SET username = ?, handle = ?, bio = ? WHERE user_id = ?",
+            (username, handle, bio, user["user_id"]),
+        )
         updated = dict(conn.execute("SELECT * FROM users WHERE user_id = ?", (user["user_id"],)).fetchone())
     return jsonify({"ok": True, "user": updated})
 
@@ -216,7 +252,13 @@ def api_create_post():
     if not content or len(content) > 320:
         return jsonify({"ok": False, "error": "Post 1-320 chars ki honi chahiye."}), 400
     with get_db() as conn:
-        conn.execute("INSERT INTO posts (author_id, room, content) VALUES (?, ?, ?)", (user["user_id"], room, content))
+        conn.execute(
+            """
+            INSERT INTO posts (author_id, author_name, author_handle, room, content)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (user["user_id"], user["username"], user["handle"], room, content),
+        )
         conn.execute("UPDATE users SET flex_score = flex_score + 5 WHERE user_id = ?", (user["user_id"],))
     return jsonify({"ok": True})
 
@@ -246,7 +288,7 @@ def api_react_post(post_id):
             (2 if kind == "like" else 10, post["author_id"]),
         )
         if post["author_id"] != user["user_id"]:
-            push_notif(conn, post["author_id"], f"@{user['user_id']} ne tumhari post par {kind} kiya.")
+            push_notif(conn, post["author_id"], f"@{user['handle']} ({user['user_id']}) ne tumhari post par {kind} kiya.")
         updated = dict(conn.execute("SELECT id, likes, flexes FROM posts WHERE id = ?", (post_id,)).fetchone())
     return jsonify({"ok": True, "post": updated})
 
@@ -279,7 +321,7 @@ def api_shop_buy():
     if not item:
         return jsonify({"ok": False, "error": "Item not found."}), 404
     if user["coins"] < item["cost"]:
-        return jsonify({"ok": False, "error": "Coins kam hain, Watch Ad se kamao."}), 400
+        return jsonify({"ok": False, "error": "AdCoins kam hain, Watch Ad se kamao."}), 400
     with get_db() as conn:
         conn.execute(
             "UPDATE users SET coins = coins - ?, equipped_badge = ?, flex_score = flex_score + 25 WHERE user_id = ?",
@@ -296,27 +338,23 @@ def api_dms():
     if not user:
         return jsonify({"ok": False, "error": "Login required."}), 401
     if request.method == "GET":
-        peer = clean_id(request.args.get("peer"))
         with get_db() as conn:
-            if peer:
-                rows = conn.execute(
-                    "SELECT * FROM dms WHERE (sender_id=? AND recipient_id=?) OR (sender_id=? AND recipient_id=?) ORDER BY id DESC LIMIT 40",
-                    (user["user_id"], peer, peer, user["user_id"]),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    "SELECT * FROM dms WHERE sender_id=? OR recipient_id=? ORDER BY id DESC LIMIT 40",
-                    (user["user_id"], user["user_id"]),
-                ).fetchall()
+            rows = conn.execute(
+                "SELECT * FROM dms WHERE sender_id=? OR recipient_id=? ORDER BY id DESC LIMIT 40",
+                (user["user_id"], user["user_id"]),
+            ).fetchall()
         return jsonify({"ok": True, "messages": [dict(r) for r in rows]})
     data = request.get_json(silent=True) or {}
     recipient = clean_id(data.get("recipient_id"))
     content = str(data.get("content", "")).strip()
     if not recipient or not content or len(content) > 300:
-        return jsonify({"ok": False, "error": "Valid recipient aur message do."}), 400
+        return jsonify({"ok": False, "error": "Valid recipient ID aur message do."}), 400
     with get_db() as conn:
-        conn.execute("INSERT INTO dms (sender_id, recipient_id, content) VALUES (?, ?, ?)", (user["user_id"], recipient, content))
-        push_notif(conn, recipient, f"@{user['user_id']} ka naya DM aaya.")
+        conn.execute(
+            "INSERT INTO dms (sender_id, sender_handle, recipient_id, content) VALUES (?, ?, ?, ?)",
+            (user["user_id"], user["handle"], recipient, content),
+        )
+        push_notif(conn, recipient, f"@{user['handle']} ka naya DM aaya.")
     return jsonify({"ok": True})
 
 
@@ -325,15 +363,21 @@ def api_reward_ad():
     user = get_current_user()
     if not user:
         return jsonify({"ok": False, "error": "Login required."}), 401
-    reward = 25
+    raw_sec = (request.get_json(silent=True) or {}).get("seconds", 5)
+    try:
+        seconds = int(raw_sec)
+    except (TypeError, ValueError):
+        seconds = 5
+    seconds = max(1, min(seconds, 60))
+    reward = seconds
     with get_db() as conn:
         conn.execute(
-            "UPDATE users SET coins = coins + ?, ads_watched = ads_watched + 1, flex_score = flex_score + 15 WHERE user_id = ?",
-            (reward, user["user_id"]),
+            "UPDATE users SET coins = coins + ?, ads_watched = ads_watched + 1, flex_score = flex_score + ? WHERE user_id = ?",
+            (reward, max(5, seconds * 2), user["user_id"]),
         )
-        push_notif(conn, user["user_id"], f"Watch Ad reward: +{reward} coins mile.")
+        push_notif(conn, user["user_id"], f"{seconds}s ad dekha: +{reward} AdCoins mile.")
         updated = dict(conn.execute("SELECT * FROM users WHERE user_id = ?", (user["user_id"],)).fetchone())
-    return jsonify({"ok": True, "reward": reward, "user": updated})
+    return jsonify({"ok": True, "seconds": seconds, "reward": reward, "user": updated})
 
 
 INDEX_HTML = r"""<!doctype html>
@@ -346,56 +390,66 @@ INDEX_HTML = r"""<!doctype html>
     :root { --bg:#050914; --panel:#0c152b; --panel2:#122042; --line:rgba(255,255,255,.1); --text:#eef4ff; --muted:#93a4c3; --accent:#38bdf8; --accent2:#a855f7; --ok:#22c55e; --err:#f87171; }
     * { box-sizing:border-box; }
     body { margin:0; font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif; background:radial-gradient(circle at top,#112046 0%,var(--bg) 55%); color:var(--text); min-height:100vh; }
-    header { position:sticky; top:0; z-index:30; display:flex; flex-wrap:wrap; gap:10px; align-items:center; justify-content:space-between; padding:12px 18px; background:rgba(12,21,43,.94); backdrop-filter:blur(10px); border-bottom:1px solid var(--line); }
-    .brand { font-weight:900; font-size:18px; }
+    header { position:sticky; top:0; z-index:30; display:flex; flex-wrap:wrap; gap:8px; align-items:center; justify-content:space-between; padding:12px 16px; background:rgba(12,21,43,.95); backdrop-filter:blur(10px); border-bottom:1px solid var(--line); }
+    .brand { display:flex; align-items:center; gap:10px; font-weight:900; font-size:17px; }
     .controls { display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
-    .pill { padding:6px 11px; border-radius:999px; font-size:12px; font-weight:700; background:rgba(255,255,255,.06); border:1px solid var(--line); }
-    button { cursor:pointer; border:0; border-radius:10px; padding:8px 13px; font-weight:700; font-size:13px; background:var(--accent); color:#04101f; }
-    button.secondary { background:rgba(255,255,255,.09); color:var(--text); border:1px solid var(--line); }
+    .pill { padding:6px 10px; border-radius:999px; background:rgba(255,255,255,.07); border:1px solid var(--line); font-size:12px; font-weight:700; }
+    button { cursor:pointer; border:0; border-radius:10px; padding:8px 12px; font-weight:700; font-size:13px; background:var(--accent); color:#04101f; }
+    button.secondary { background:rgba(255,255,255,.1); color:var(--text); border:1px solid var(--line); }
     button.flex-btn { background:linear-gradient(135deg,var(--accent),var(--accent2)); color:#fff; }
     button:disabled { opacity:.45; cursor:not-allowed; }
-    .layout { max-width:1160px; margin:18px auto; padding:0 14px; display:grid; grid-template-columns:215px 1fr 330px; gap:16px; }
+    .layout { max-width:1160px; margin:18px auto; padding:0 14px; display:grid; grid-template-columns:210px 1fr 330px; gap:16px; }
     @media (max-width:980px) { .layout { grid-template-columns:1fr; } }
     .card { background:var(--panel); border:1px solid var(--line); border-radius:16px; padding:14px; margin-bottom:14px; }
     .sticky { position:sticky; top:74px; }
     .nav-btn { width:100%; text-align:left; margin-bottom:6px; background:transparent; color:var(--muted); border:1px solid transparent; }
     .nav-btn.active { background:var(--panel2); color:var(--text); border-color:var(--line); }
-    textarea,input,select { width:100%; border-radius:10px; border:1px solid var(--line); background:#070d1d; color:var(--text); padding:10px 12px; font-size:14px; }
+    textarea,input,select { width:100%; border-radius:10px; border:1px solid var(--line); background:#070d1d; color:var(--text); padding:10px; font-size:14px; }
     .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
     .post,.shop-item,.poll-box { padding:12px; border-radius:12px; background:rgba(255,255,255,.03); border:1px solid var(--line); margin-bottom:10px; }
-    .meta { font-size:12px; color:var(--muted); margin-bottom:5px; }
-    .label { font-size:11px; color:var(--muted); text-transform:uppercase; letter-spacing:.8px; text-align:center; margin-bottom:8px; }
-    .ad-slot { width:300px; min-height:250px; margin:0 auto; border-radius:12px; overflow:hidden; background:#070d1d; }
-    .leader-row { display:flex; justify-content:space-between; padding:7px 0; border-bottom:1px solid rgba(255,255,255,.06); font-size:13px; }
-    .msg { font-size:13px; color:var(--ok); min-height:18px; }
-    .err { color:var(--err); }
+    .meta { font-size:12px; color:var(--muted); margin-bottom:4px; }
+    .ad-box { width:300px; min-height:250px; margin:0 auto; border-radius:12px; overflow:hidden; background:#070d1d; }
+    video.ad-video { width:100%; max-height:230px; border-radius:12px; background:#000; display:block; margin:10px auto; }
     .hidden { display:none !important; }
-    .modal-backdrop,.ad-overlay { position:fixed; inset:0; z-index:70; display:none; align-items:center; justify-content:center; padding:16px; background:rgba(2,6,15,.88); }
-    .modal-backdrop.open,.ad-overlay.open { display:flex; }
-    .modal-box,.ad-box { position:relative; width:100%; max-width:400px; background:var(--panel); border:1px solid var(--line); border-radius:18px; padding:20px; text-align:center; }
-    .modal-box { text-align:left; }
+    .modal,.overlay { position:fixed; inset:0; z-index:70; display:none; align-items:center; justify-content:center; padding:16px; background:rgba(2,6,15,.88); }
+    .modal.open,.overlay.open { display:flex; }
+    .box { position:relative; width:100%; max-width:410px; background:var(--panel); border:1px solid var(--line); border-radius:18px; padding:20px; }
     .close-x { position:absolute; top:12px; right:12px; width:34px; height:34px; padding:0; border-radius:999px; font-size:20px; background:rgba(255,255,255,.12); color:var(--text); }
+    .msg { font-size:13px; color:var(--ok); }
+    .err { color:var(--err); }
     #toast { position:fixed; bottom:18px; right:18px; z-index:90; background:var(--panel2); border:1px solid var(--accent); padding:10px 14px; border-radius:12px; font-size:13px; display:none; }
   </style>
 </head>
 <body>
   <header>
-    <div class="brand">AddFlex Arena</div>
+    <div class="brand">
+      <svg width="28" height="28" viewBox="0 0 32 32" aria-hidden="true">
+        <defs><linearGradient id="afg" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="#38bdf8"/><stop offset="100%" stop-color="#a855f7"/></linearGradient></defs>
+        <rect width="32" height="32" rx="9" fill="url(#afg)"/>
+        <path d="M16 6L25 25h-4.4l-1.6-3.7h-6L11.4 25H7L16 6zm0 8.3l-1.6 3.8h3.2L16 14.3z" fill="#060d1f"/>
+      </svg>
+      <span>AddFlex Arena</span>
+    </div>
     <div class="controls">
-      <span class="pill" id="userBadge">ID: Not Logged In</span>
-      <span class="pill" id="badgePill">Badge: Rookie</span>
-      <span class="pill" id="coinsBadge">Coins: 0</span>
+      <span class="pill" id="userBadge">Not Logged In</span>
+      <span class="pill" id="coinsBadge">AdCoins: 0</span>
       <span class="pill" id="flexBadge">Flex: 0</span>
-      <button type="button" onclick="startWatchAd()">Watch Ad (+25)</button>
-      <button type="button" class="secondary" id="musicBtn" onclick="toggleBgMusic()">Music: OFF</button>
-      <button type="button" class="secondary hidden" id="switchIdBtn" onclick="openAuthModal({ switching: true })">Switch ID</button>
+      <select id="adDurationSelect" style="width:auto;padding:7px 9px;font-size:12px;">
+        <option value="5">5s Ad (+5)</option>
+        <option value="10">10s Ad (+10)</option>
+        <option value="15">15s Ad (+15)</option>
+        <option value="30">30s Ad (+30)</option>
+      </select>
+      <button type="button" onclick="startWatchAd()">Watch Ad</button>
+      <button type="button" class="secondary" id="musicBtn" onclick="toggleMusic()">Music: OFF</button>
+      <button type="button" class="secondary hidden" id="switchIdBtn" onclick="openAuthModal(true)">Switch ID</button>
     </div>
   </header>
 
   <main class="layout">
     <aside>
       <div class="card sticky">
-        <div class="label">Rooms</div>
+        <div class="meta" style="text-align:center;text-transform:uppercase;">Rooms</div>
         <button class="nav-btn active" data-room="ALL" onclick="selectRoom('ALL', this)">All Rooms</button>
         {% for r in rooms %}<button class="nav-btn" data-room="{{ r }}" onclick="selectRoom('{{ r }}', this)">{{ r }}</button>{% endfor %}
         <hr style="border:0;border-top:1px solid var(--line);margin:10px 0;" />
@@ -410,43 +464,35 @@ INDEX_HTML = r"""<!doctype html>
     <section>
       <div id="feedView">
         <div class="card">
-          <h3 style="margin-top:0;">Post to Arena</h3>
           <div class="row" style="margin-bottom:8px;">
-            <select id="postRoom" style="max-width:170px;">{% for r in rooms %}<option value="{{ r }}">{{ r }}</option>{% endfor %}</select>
+            <select id="postRoom" style="max-width:165px;">{% for r in rooms %}<option value="{{ r }}">{{ r }}</option>{% endfor %}</select>
             <input id="feedSearch" type="text" placeholder="Search feed..." oninput="filterFeed()" style="max-width:220px;" />
             <span class="msg" id="postMsg"></span>
           </div>
           <textarea id="postInput" rows="3" placeholder="Apna flex, clip ya update likho..."></textarea>
           <div style="margin-top:10px;display:flex;justify-content:flex-end;"><button type="button" onclick="createPost()">Publish (+5 Flex)</button></div>
         </div>
-        <div class="card">
-          <h3 style="margin-top:0;">Live Feed</h3>
-          <div id="feedList">
-            {% for p in posts %}
-            <div class="post" data-room="{{ p.room }}" data-text="{{ (p.author_id ~ ' ' ~ p.content)|lower }}">
-              <div class="meta">@{{ p.author_id }} · #{{ p.room }} · {{ p.created_at }}</div>
-              <div class="post-body"></div>
-              <div class="row" style="margin-top:9px;">
-                <button type="button" class="secondary" onclick="reactPost({{ p.id }}, 'like', this)">Like (<span class="cnt">{{ p.likes }}</span>)</button>
-                <button type="button" class="flex-btn" onclick="reactPost({{ p.id }}, 'flex', this)">Flex (<span class="cnt">{{ p.flexes }}</span>)</button>
-              </div>
+        <div class="card" id="feedList">
+          {% for p in posts %}
+          <div class="post" data-room="{{ p.room }}" data-text="{{ (p.author_id ~ ' ' ~ p.author_name ~ ' ' ~ p.author_handle ~ ' ' ~ p.content)|lower }}">
+            <div class="meta"><strong>{{ p.author_name }}</strong> @{{ p.author_handle }} · {{ p.author_id }} · #{{ p.room }} · {{ p.created_at }}</div>
+            <div class="body"></div>
+            <div class="row" style="margin-top:8px;">
+              <button type="button" class="secondary" onclick="reactPost({{ p.id }}, 'like', this)">Like (<span class="c">{{ p.likes }}</span>)</button>
+              <button type="button" class="flex-btn" onclick="reactPost({{ p.id }}, 'flex', this)">Flex (<span class="c">{{ p.flexes }}</span>)</button>
             </div>
-            {% endfor %}
           </div>
+          {% endfor %}
         </div>
       </div>
 
       <div id="dmView" class="card hidden">
         <h3 style="margin-top:0;">Direct Messages</h3>
-        <div class="row" style="margin-bottom:10px;">
-          <input id="dmPeerInput" type="text" placeholder="Recipient ID (e.g. ARENA_BOT)" style="max-width:240px;" />
-          <button type="button" class="secondary" onclick="loadDms()">Load</button>
-        </div>
-        <div class="row" style="margin-bottom:10px;">
-          <input id="dmTextInput" type="text" placeholder="Message likho..." />
+        <div class="row" style="margin-bottom:8px;">
+          <input id="dmPeer" type="text" placeholder="Recipient ID (e.g. BOT_01)" style="max-width:220px;" />
+          <input id="dmText" type="text" placeholder="Message..." />
           <button type="button" onclick="sendDm()">Send</button>
         </div>
-        <div id="dmMsg" class="msg" style="margin-bottom:8px;"></div>
         <div id="dmList"></div>
       </div>
 
@@ -454,7 +500,7 @@ INDEX_HTML = r"""<!doctype html>
         <h3 style="margin-top:0;">Coin Shop</h3>
         {% for s in shop_items %}
         <div class="shop-item row" style="justify-content:space-between;">
-          <div><strong>{{ s.name }}</strong> <span class="meta">({{ s.cost }} coins)</span><div class="meta">{{ s.desc }}</div></div>
+          <div><strong>{{ s.name }}</strong> <span class="meta">({{ s.cost }} AdCoins)</span><div class="meta">{{ s.desc }}</div></div>
           <button type="button" onclick="buyItem('{{ s.id }}')">Unlock</button>
         </div>
         {% endfor %}
@@ -476,43 +522,62 @@ INDEX_HTML = r"""<!doctype html>
 
       <div id="profileView" class="card hidden">
         <h3 style="margin-top:0;">Profile & Alerts</h3>
+        <div class="row" style="margin-bottom:8px;">
+          <input id="profName" type="text" placeholder="Username" value="{{ current_user.username if current_user else '' }}" />
+          <input id="profHandle" type="text" placeholder="@handle" value="{{ current_user.handle if current_user else '' }}" />
+        </div>
         <textarea id="bioInput" rows="2" placeholder="Apna bio likho...">{{ current_user.bio if current_user else '' }}</textarea>
-        <div style="margin-top:8px;"><button type="button" onclick="saveBio()">Save Bio</button> <span id="bioMsg" class="msg"></span></div>
+        <div style="margin-top:8px;"><button type="button" onclick="saveProfile()">Save Profile</button> <span id="bioMsg" class="msg"></span></div>
         <h4>Notifications</h4>
         <div id="notifList">{% for n in notifs %}<div class="post"><div class="meta">{{ n.created_at }}</div><div>{{ n.message }}</div></div>{% endfor %}</div>
       </div>
     </section>
 
     <aside>
-      <div class="card sticky">
-        <div class="label">Permanent Banner · 300×250</div>
-        <div id="permanentBannerSlot" class="ad-slot"></div>
-        <h4 style="margin:16px 0 8px;">Top Flex Leaderboard</h4>
+      <div class="card">
+        <div class="meta" style="text-align:center;">Permanent Banner · 300×250</div>
+        <div id="permanentBannerSlot" class="ad-box"></div>
+      </div>
+      <div class="card">
+        <h4 style="margin-top:0;">Leaderboard</h4>
         {% for l in leaders %}
-        <div class="leader-row"><span>#{{ loop.index }} @{{ l.user_id }}</span><span>{{ l.flex_score }} flex · {{ l.coins }}c</span></div>
+        <div class="row" style="justify-content:space-between;padding:5px 0;border-bottom:1px solid rgba(255,255,255,.06);">
+          <span>#{{ loop.index }} <strong>{{ l.username }}</strong> @{{ l.handle }}</span>
+          <span>{{ l.flex_score }} flex · {{ l.coins }}c</span>
+        </div>
         {% endfor %}
       </div>
     </aside>
   </main>
 
-  <div id="authModal" class="modal-backdrop" role="dialog" aria-modal="true">
-    <div class="modal-box">
-      <button id="authCloseBtn" class="close-x hidden" type="button" aria-label="Cancel Switch ID" onclick="closeAuthModal()">×</button>
-      <h3 id="authTitle" style="margin-top:0;">Enter Your Arena ID</h3>
-      <p id="authSubtitle" class="meta">Pehli baar login ke liye ID zaroori hai.</p>
-      <input id="loginIdInput" type="text" maxlength="24" placeholder="e.g. STRAIKY_96" />
-      <div style="margin-top:12px;"><button type="button" style="width:100%;" onclick="submitLogin()">Continue</button></div>
-      <div id="authMsg" class="msg err" style="margin-top:8px;"></div>
+  <div id="authModal" class="modal">
+    <div class="box">
+      <button id="authCloseBtn" class="close-x hidden" type="button" onclick="closeAuthModal()">×</button>
+      <div class="brand" style="margin-bottom:10px;">
+        <svg width="24" height="24" viewBox="0 0 32 32" aria-hidden="true">
+          <rect width="32" height="32" rx="9" fill="#38bdf8"/>
+          <path d="M16 6L25 25h-4.4l-1.6-3.7h-6L11.4 25H7L16 6z" fill="#060d1f"/>
+        </svg>
+        <span id="authTitle">Enter Arena ID</span>
+      </div>
+      <div style="display:flex;flex-direction:column;gap:8px;">
+        <input id="loginIdInput" type="text" maxlength="24" placeholder="Arena ID (e.g. STRAIKY_96)" />
+        <input id="loginNameInput" type="text" maxlength="28" placeholder="Username (e.g. Amit)" />
+        <input id="loginHandleInput" type="text" maxlength="20" placeholder="Handle (e.g. straiky96)" />
+      </div>
+      <div style="margin-top:10px;"><button type="button" style="width:100%;" onclick="submitLogin()">Continue</button></div>
+      <div id="authErr" class="msg err" style="margin-top:8px;"></div>
     </div>
   </div>
 
-  <div id="adOverlay" class="ad-overlay" role="dialog" aria-modal="true">
-    <div class="ad-box">
-      <h3 style="margin:0;">Sponsored Reward Ad</h3>
-      <div id="adTimerText" class="meta" style="margin-top:4px;">Please wait 5s...</div>
-      <div id="rewardAdSlot" class="ad-slot" style="margin:12px auto;"></div>
-      <button id="claimRewardBtn" type="button" disabled onclick="claimReward()">Claim +25 Coins</button>
-      <button type="button" class="secondary" style="margin-left:6px;" onclick="closeAdOverlay()">Close</button>
+  <div id="adOverlay" class="overlay">
+    <div class="box" style="text-align:center;">
+      <h3 style="margin-top:0;">Watch Ad (Time-Based AdCoins)</h3>
+      <div id="adTimer" class="meta">Watched: 0s / 5s</div>
+      <video id="rewardVideoAd" class="ad-video hidden" controls playsinline></video>
+      <div id="rewardAdSlot" class="ad-box" style="margin:10px auto;"></div>
+      <button id="claimBtn" type="button" disabled onclick="claimReward()">Claim AdCoins</button>
+      <button type="button" class="secondary" onclick="closeAdOverlay()">Close</button>
     </div>
   </div>
 
@@ -521,166 +586,200 @@ INDEX_HTML = r"""<!doctype html>
   <script>
     const ADSTERRA_KEY = {{ adsterra_key|tojson }};
     const ADSTERRA_SRC = {{ adsterra_src|tojson }};
-    const RAW_POSTS = {{ posts|tojson }};
+    const VIDEO_AD_URL = {{ video_ad_url|tojson }};
+    const POSTS = {{ posts|tojson }};
     let currentUser = {{ current_user|tojson }};
-    let isSwitchingId = false, authModalLocked = true, activeRoom = "ALL";
-    let audioCtx = null, musicTimer = null, musicEnabled = false, pausedByAd = false;
+    let isSwitchingId = false, locked = true, activeRoom = "ALL";
+    let audioCtx = null, masterGain = null, musicTimer = null;
+    let musicOn = false, pausedByAd = false;
 
-    function showToast(text) {
+    function toast(msg) {
       const el = document.getElementById("toast");
-      el.textContent = text;
+      el.textContent = msg;
       el.style.display = "block";
-      clearTimeout(showToast._t);
-      showToast._t = setTimeout(() => { el.style.display = "none"; }, 2600);
+      clearTimeout(toast._t);
+      toast._t = setTimeout(() => { el.style.display = "none"; }, 2600);
     }
 
     function ensureAudio() {
       const Ctx = window.AudioContext || window.webkitAudioContext;
       if (!Ctx) return null;
-      if (!audioCtx) audioCtx = new Ctx();
-      if (audioCtx.state === "suspended") audioCtx.resume();
+      if (!audioCtx) {
+        audioCtx = new Ctx();
+        masterGain = audioCtx.createGain();
+        masterGain.gain.value = 0.22;
+        masterGain.connect(audioCtx.destination);
+      }
+      if (audioCtx.state === "suspended") audioCtx.resume().catch(() => {});
       return audioCtx;
     }
 
-    function playSfx(freq = 540, duration = 0.08) {
+    function playSfx(freq = 520, dur = 0.1) {
       const ctx = ensureAudio();
-      if (!ctx) return;
+      if (!ctx || !masterGain) return;
+      const now = ctx.currentTime;
       const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
+      const g = ctx.createGain();
       osc.type = "sine";
-      osc.frequency.value = freq;
-      gain.gain.setValueAtTime(0.035, ctx.currentTime);
-      gain.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + duration);
-      osc.connect(gain); gain.connect(ctx.destination);
-      osc.start(); osc.stop(ctx.currentTime + duration);
+      osc.frequency.setValueAtTime(freq, now);
+      osc.frequency.exponentialRampToValueAtTime(freq * 1.18, now + dur);
+      g.gain.setValueAtTime(0.001, now);
+      g.gain.linearRampToValueAtTime(0.18, now + 0.015);
+      g.gain.exponentialRampToValueAtTime(0.0008, now + dur);
+      osc.connect(g);
+      g.connect(masterGain);
+      osc.start(now);
+      osc.stop(now + dur + 0.02);
+    }
+
+    // Soft lo-fi chord pad + gentle pluck (no harsh beeps)
+    const CHORDS = [
+      [130.81, 196.0, 246.94, 293.66], // Cmaj9
+      [110.0,  164.81, 220.0, 261.63], // Am9
+      [87.31,  130.81, 196.0, 220.0],  // Fmaj9
+      [98.0,   146.83, 196.0, 246.94], // G6
+    ];
+
+    function playPadChord(freqs, dur = 2.3) {
+      const ctx = ensureAudio();
+      if (!ctx || !masterGain) return;
+      const now = ctx.currentTime;
+      const filter = ctx.createBiquadFilter();
+      filter.type = "lowpass";
+      filter.frequency.setValueAtTime(920, now);
+      filter.connect(masterGain);
+
+      freqs.forEach((f, idx) => {
+        const osc = ctx.createOscillator();
+        const g = ctx.createGain();
+        osc.type = idx === 0 ? "sine" : "triangle";
+        osc.frequency.value = f;
+        g.gain.setValueAtTime(0.0008, now);
+        g.gain.linearRampToValueAtTime(0.055 / (idx * 0.4 + 1), now + 0.35);
+        g.gain.exponentialRampToValueAtTime(0.0008, now + dur);
+        osc.connect(g);
+        g.connect(filter);
+        osc.start(now);
+        osc.stop(now + dur + 0.05);
+      });
     }
 
     function startMusic() {
       if (musicTimer) return;
-      const notes = [220, 261.63, 293.66, 329.63, 392.0];
-      let i = 0;
+      let step = 0;
+      playPadChord(CHORDS[0], 2.4);
+      step = 1;
       musicTimer = setInterval(() => {
-        if (!musicEnabled) return;
-        const ctx = ensureAudio();
-        if (!ctx) return;
-        const osc = ctx.createOscillator();
-        const gain = ctx.createGain();
-        osc.type = "triangle";
-        osc.frequency.value = notes[i % notes.length];
-        gain.gain.setValueAtTime(0.02, ctx.currentTime);
-        gain.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + 0.42);
-        osc.connect(gain); gain.connect(ctx.destination);
-        osc.start(); osc.stop(ctx.currentTime + 0.45);
-        i++;
-      }, 620);
+        if (!musicOn) return;
+        playPadChord(CHORDS[step % CHORDS.length], 2.4);
+        step++;
+      }, 2500);
     }
 
     function stopMusic() {
-      if (musicTimer) { clearInterval(musicTimer); musicTimer = null; }
-    }
-
-    function updateMusicBtn() {
-      document.getElementById("musicBtn").textContent = musicEnabled ? "Music: ON" : "Music: OFF";
-    }
-
-    function toggleBgMusic() {
-      musicEnabled = !musicEnabled;
-      pausedByAd = false;
-      if (musicEnabled) { startMusic(); playSfx(660, 0.08); }
-      else { stopMusic(); }
-      updateMusicBtn();
-    }
-
-    function renderUserUI() {
-      const switchBtn = document.getElementById("switchIdBtn");
-      if (currentUser) {
-        document.getElementById("userBadge").textContent = "ID: @" + currentUser.user_id;
-        document.getElementById("badgePill").textContent = "Badge: " + (currentUser.equipped_badge || "Rookie");
-        document.getElementById("coinsBadge").textContent = "Coins: " + currentUser.coins;
-        document.getElementById("flexBadge").textContent = "Flex: " + currentUser.flex_score;
-        switchBtn.classList.remove("hidden");
-      } else {
-        document.getElementById("userBadge").textContent = "ID: Not Logged In";
-        document.getElementById("badgePill").textContent = "Badge: Rookie";
-        document.getElementById("coinsBadge").textContent = "Coins: 0";
-        document.getElementById("flexBadge").textContent = "Flex: 0";
-        switchBtn.classList.add("hidden");
+      if (musicTimer) {
+        clearInterval(musicTimer);
+        musicTimer = null;
       }
     }
 
-    // Logged out / first login => NO X, NO backdrop, NO Escape.
-    // Logged in + Switch ID => X visible; cancel keeps currentUser untouched.
-    function syncAuthModalLock() {
-      const hasSession = Boolean(currentUser && currentUser.user_id);
-      authModalLocked = !(hasSession && isSwitchingId);
-      document.getElementById("authCloseBtn").classList.toggle("hidden", authModalLocked);
-      document.getElementById("authTitle").textContent =
-        hasSession && isSwitchingId ? "Switch Arena ID" : "Enter Your Arena ID";
-      document.getElementById("authSubtitle").textContent =
-        hasSession && isSwitchingId
-          ? "Current ID: @" + currentUser.user_id + " (cancel karne ke liye × dabao)."
-          : "Pehli baar login ke liye ID zaroori hai.";
+    function updateMusicBtn() {
+      document.getElementById("musicBtn").textContent = musicOn ? "Music: ON" : "Music: OFF";
     }
 
-    function openAuthModal({ switching = false } = {}) {
+    function toggleMusic() {
+      musicOn = !musicOn;
+      pausedByAd = false;
+      if (musicOn) {
+        startMusic();
+        playSfx(620, 0.09);
+      } else {
+        stopMusic();
+      }
+      updateMusicBtn();
+    }
+
+    function renderUser() {
+      const sw = document.getElementById("switchIdBtn");
+      if (currentUser) {
+        const badge = currentUser.equipped_badge && currentUser.equipped_badge !== "Rookie"
+          ? ` [${currentUser.equipped_badge}]` : "";
+        document.getElementById("userBadge").textContent =
+          `${currentUser.username} @${currentUser.handle} · ${currentUser.user_id}${badge}`;
+        document.getElementById("coinsBadge").textContent = `AdCoins: ${currentUser.coins}`;
+        document.getElementById("flexBadge").textContent = `Flex: ${currentUser.flex_score}`;
+        sw.classList.remove("hidden");
+      } else {
+        document.getElementById("userBadge").textContent = "Not Logged In";
+        document.getElementById("coinsBadge").textContent = "AdCoins: 0";
+        document.getElementById("flexBadge").textContent = "Flex: 0";
+        sw.classList.add("hidden");
+      }
+    }
+
+    // Strict rule:
+    // - Not logged in / first login => NO X, NO backdrop close, NO Escape close
+    // - Logged in + Switch ID => X visible, cancel keeps old session safe
+    function openAuthModal(switching = false) {
       if (switching && !currentUser) return;
       isSwitchingId = Boolean(switching);
-      document.getElementById("authMsg").textContent = "";
-      document.getElementById("loginIdInput").value = "";
-      syncAuthModalLock();
+      locked = !(currentUser && isSwitchingId);
+      document.getElementById("authCloseBtn").classList.toggle("hidden", locked);
+      document.getElementById("authTitle").textContent = locked ? "Enter Arena ID" : "Switch Arena ID";
+      document.getElementById("authErr").textContent = "";
+      document.getElementById("loginIdInput").value = currentUser ? currentUser.user_id : "";
+      document.getElementById("loginNameInput").value = currentUser ? currentUser.username : "";
+      document.getElementById("loginHandleInput").value = currentUser ? currentUser.handle : "";
       document.getElementById("authModal").classList.add("open");
       setTimeout(() => document.getElementById("loginIdInput").focus(), 40);
     }
 
     function closeAuthModal() {
-      if (authModalLocked) return;
+      if (locked) return;
       isSwitchingId = false;
       document.getElementById("authModal").classList.remove("open");
     }
 
     document.getElementById("authModal").addEventListener("click", (e) => {
-      if (e.target.id === "authModal" && !authModalLocked) closeAuthModal();
+      if (e.target.id === "authModal" && !locked) closeAuthModal();
     });
     document.addEventListener("keydown", (e) => {
-      if (e.key === "Escape" && !authModalLocked) closeAuthModal();
+      if (e.key === "Escape" && !locked) closeAuthModal();
     });
 
     async function submitLogin() {
-      const val = document.getElementById("loginIdInput").value;
+      const payload = {
+        user_id: document.getElementById("loginIdInput").value,
+        username: document.getElementById("loginNameInput").value,
+        handle: document.getElementById("loginHandleInput").value,
+      };
       const res = await fetch("/api/login", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ user_id: val }),
+        body: JSON.stringify(payload),
       });
       const data = await res.json();
       if (!res.ok || !data.ok) {
-        document.getElementById("authMsg").textContent = data.error || "Login failed.";
+        document.getElementById("authErr").textContent = data.error || "Login failed";
         return;
       }
       currentUser = data.user;
       isSwitchingId = false;
-      renderUserUI();
+      renderUser();
       playSfx(740, 0.12);
       document.getElementById("authModal").classList.remove("open");
-      showToast("Logged in as @" + currentUser.user_id);
-    }
-
-    function hydrateFeedText() {
-      const cards = document.querySelectorAll("#feedList .post");
-      cards.forEach((card, idx) => {
-        const body = card.querySelector(".post-body");
-        if (body && RAW_POSTS[idx]) body.textContent = RAW_POSTS[idx].content;
-      });
+      toast(`Active: ${currentUser.username} (@${currentUser.handle})`);
     }
 
     function switchView(view) {
       ["feed", "dm", "shop", "polls", "profile"].forEach((v) => {
         document.getElementById(v + "View").classList.toggle("hidden", v !== view);
       });
-      if (view === "dm" || view === "profile") {
-        if (!currentUser) { openAuthModal({ switching: false }); return; }
-        if (view === "dm") loadDms();
+      if ((view === "dm" || view === "profile") && !currentUser) {
+        openAuthModal(false);
+        return;
       }
+      if (view === "dm") loadDms();
     }
 
     function selectRoom(room, btn) {
@@ -693,35 +792,37 @@ INDEX_HTML = r"""<!doctype html>
 
     function filterFeed() {
       const q = (document.getElementById("feedSearch").value || "").trim().toLowerCase();
-      document.querySelectorAll("#feedList .post").forEach((p) => {
-        const roomOk = activeRoom === "ALL" || p.dataset.room === activeRoom;
-        const textOk = !q || (p.dataset.text || "").includes(q);
-        p.classList.toggle("hidden", !(roomOk && textOk));
+      document.querySelectorAll("#feedList .post").forEach((el) => {
+        const roomOk = activeRoom === "ALL" || el.dataset.room === activeRoom;
+        const textOk = !q || (el.dataset.text || "").includes(q);
+        el.classList.toggle("hidden", !(roomOk && textOk));
       });
     }
 
     async function createPost() {
-      if (!currentUser) { openAuthModal({ switching: false }); return; }
-      const content = document.getElementById("postInput").value;
-      const room = document.getElementById("postRoom").value;
+      if (!currentUser) return openAuthModal(false);
       const res = await fetch("/api/posts", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ content, room }),
+        body: JSON.stringify({
+          room: document.getElementById("postRoom").value,
+          content: document.getElementById("postInput").value,
+        }),
       });
       const data = await res.json();
       const msg = document.getElementById("postMsg");
       if (!res.ok || !data.ok) {
-        msg.className = "msg err"; msg.textContent = data.error || "Failed.";
+        msg.className = "msg err";
+        msg.textContent = data.error || "Error";
         return;
       }
-      playSfx(620, 0.08);
+      playSfx(640, 0.09);
       location.reload();
     }
 
-    async function reactPost(postId, kind, btn) {
-      if (!currentUser) { openAuthModal({ switching: false }); return; }
-      const res = await fetch(`/api/posts/${postId}/react`, {
+    async function reactPost(id, kind, btn) {
+      if (!currentUser) return openAuthModal(false);
+      const res = await fetch(`/api/posts/${id}/react`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ kind }),
@@ -729,59 +830,52 @@ INDEX_HTML = r"""<!doctype html>
       const data = await res.json();
       if (res.ok && data.ok) {
         const card = btn.closest(".post");
-        card.querySelectorAll(".cnt")[0].textContent = data.post.likes;
-        card.querySelectorAll(".cnt")[1].textContent = data.post.flexes;
+        card.querySelectorAll(".c")[0].textContent = data.post.likes;
+        card.querySelectorAll(".c")[1].textContent = data.post.flexes;
         playSfx(kind === "flex" ? 880 : 540, 0.08);
-        showToast(kind === "flex" ? "Flex sent!" : "Liked!");
+        toast(kind === "flex" ? "Flex sent!" : "Liked!");
       } else {
-        showToast(data.error || "Reaction skipped.");
+        toast(data.error || "Already reacted");
       }
     }
 
     async function loadDms() {
-      const peer = document.getElementById("dmPeerInput").value.trim();
-      const q = peer ? `?peer=${encodeURIComponent(peer)}` : "";
-      const res = await fetch("/api/dms" + q);
+      if (!currentUser) return;
+      const res = await fetch("/api/dms");
       const data = await res.json();
       const box = document.getElementById("dmList");
       box.innerHTML = "";
-      if (!res.ok || !data.ok) return;
-      data.messages.forEach((m) => {
+      (data.messages || []).forEach((m) => {
         const div = document.createElement("div");
         div.className = "post";
-        const meta = document.createElement("div");
-        meta.className = "meta";
-        meta.textContent = `@${m.sender_id} → @${m.recipient_id} · ${m.created_at}`;
-        const body = document.createElement("div");
-        body.textContent = m.content;
-        div.appendChild(meta); div.appendChild(body);
+        div.textContent = `@${m.sender_handle} (${m.sender_id}) → ${m.recipient_id}: ${m.content}`;
         box.appendChild(div);
       });
     }
 
     async function sendDm() {
-      if (!currentUser) { openAuthModal({ switching: false }); return; }
-      const recipient_id = document.getElementById("dmPeerInput").value;
-      const content = document.getElementById("dmTextInput").value;
+      if (!currentUser) return openAuthModal(false);
       const res = await fetch("/api/dms", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ recipient_id, content }),
+        body: JSON.stringify({
+          recipient_id: document.getElementById("dmPeer").value,
+          content: document.getElementById("dmText").value,
+        }),
       });
       const data = await res.json();
-      const msg = document.getElementById("dmMsg");
-      if (!res.ok || !data.ok) {
-        msg.className = "msg err"; msg.textContent = data.error || "DM failed.";
-        return;
+      if (res.ok && data.ok) {
+        document.getElementById("dmText").value = "";
+        playSfx(590, 0.08);
+        loadDms();
+        toast("DM sent");
+      } else {
+        toast(data.error || "DM failed");
       }
-      msg.className = "msg"; msg.textContent = "Sent!";
-      document.getElementById("dmTextInput").value = "";
-      playSfx(580, 0.07);
-      loadDms();
     }
 
     async function buyItem(itemId) {
-      if (!currentUser) { openAuthModal({ switching: false }); return; }
+      if (!currentUser) return openAuthModal(false);
       const res = await fetch("/api/shop/buy", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -790,17 +884,19 @@ INDEX_HTML = r"""<!doctype html>
       const data = await res.json();
       const msg = document.getElementById("shopMsg");
       if (!res.ok || !data.ok) {
-        msg.className = "msg err"; msg.textContent = data.error || "Unlock failed.";
+        msg.className = "msg err";
+        msg.textContent = data.error || "Unlock failed";
         return;
       }
       currentUser = data.user;
-      renderUserUI();
-      msg.className = "msg"; msg.textContent = "Unlocked: " + currentUser.equipped_badge;
+      renderUser();
+      msg.className = "msg";
+      msg.textContent = `Equipped: ${currentUser.equipped_badge}`;
       playSfx(820, 0.12);
     }
 
     async function votePoll(pollId, choice, btn) {
-      if (!currentUser) { openAuthModal({ switching: false }); return; }
+      if (!currentUser) return openAuthModal(false);
       const res = await fetch(`/api/polls/${pollId}/vote`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -812,122 +908,137 @@ INDEX_HTML = r"""<!doctype html>
         box.querySelector(".va").textContent = data.poll.votes_a;
         box.querySelector(".vb").textContent = data.poll.votes_b;
         playSfx(700, 0.08);
-        showToast("Vote recorded!");
+        toast("Vote recorded");
       } else {
-        showToast(data.error || "Vote failed.");
+        toast(data.error || "Already voted");
       }
     }
 
-    async function saveBio() {
-      if (!currentUser) { openAuthModal({ switching: false }); return; }
-      const bio = document.getElementById("bioInput").value;
+    async function saveProfile() {
+      if (!currentUser) return openAuthModal(false);
       const res = await fetch("/api/profile", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ bio }),
+        body: JSON.stringify({
+          username: document.getElementById("profName").value,
+          handle: document.getElementById("profHandle").value,
+          bio: document.getElementById("bioInput").value,
+        }),
       });
       const data = await res.json();
       const msg = document.getElementById("bioMsg");
       if (res.ok && data.ok) {
         currentUser = data.user;
-        msg.className = "msg"; msg.textContent = "Saved!";
+        renderUser();
+        msg.className = "msg";
+        msg.textContent = "Profile saved!";
       } else {
-        msg.className = "msg err"; msg.textContent = data.error || "Failed.";
+        msg.className = "msg err";
+        msg.textContent = data.error || "Failed";
       }
     }
+    let adTimer = null, adTargetSec = 5, adWatchedSec = 0;
 
-    function buildAdsterraIframe() {
-      const iframe = document.createElement("iframe");
-      iframe.style.width = "300px";
-      iframe.style.height = "250px";
-      iframe.style.border = "0";
-      iframe.setAttribute("sandbox", "allow-scripts allow-same-origin allow-popups");
-      iframe.srcdoc = `
-        <!doctype html>
-        <html><body style="margin:0;display:flex;align-items:center;justify-content:center;background:#070d1d;overflow:hidden;">
-          <script>
-            atOptions = {
-              'key': '${ADSTERRA_KEY}',
-              'format': 'iframe',
-              'height': 250,
-              'width': 300,
-              'params': {}
-            };
-          <\/script>
-          <script data-cfasync="false" src="${ADSTERRA_SRC}"><\/script>
-        </body></html>
-      `;
-      return iframe;
-    }
-
-    function mountPermanentBanner() {
-      const host = document.getElementById("permanentBannerSlot");
+    function mountAdsterra(targetId) {
+      const host = document.getElementById(targetId);
       if (!host || host.dataset.mounted === "1") return;
       host.innerHTML = "";
-      host.appendChild(buildAdsterraIframe());
+      const opt = document.createElement("script");
+      opt.text = `atOptions = {'key':'${ADSTERRA_KEY}','format':'iframe','height':250,'width':300,'params':{}};`;
+      const s = document.createElement("script");
+      s.src = ADSTERRA_SRC;
+      s.async = true;
+      s.setAttribute("data-cfasync", "false");
+      host.appendChild(opt);
+      host.appendChild(s);
       host.dataset.mounted = "1";
     }
 
-    let adTimer = null;
     function startWatchAd() {
-      if (!currentUser) { openAuthModal({ switching: false }); return; }
-      if (musicEnabled) {
+      if (!currentUser) return openAuthModal(false);
+      if (musicOn) {
         pausedByAd = true;
-        musicEnabled = false;
+        musicOn = false;
         stopMusic();
         updateMusicBtn();
       }
-      const slot = document.getElementById("rewardAdSlot");
-      slot.innerHTML = "";
-      slot.appendChild(buildAdsterraIframe());
 
-      const claimBtn = document.getElementById("claimRewardBtn");
-      const timerTxt = document.getElementById("adTimerText");
-      claimBtn.disabled = true;
+      adTargetSec = parseInt(document.getElementById("adDurationSelect").value, 10) || 5;
+      adWatchedSec = 0;
 
-      let left = 5;
-      timerTxt.textContent = `Please wait ${left}s...`;
+      const videoEl = document.getElementById("rewardVideoAd");
+      const slotEl = document.getElementById("rewardAdSlot");
+      if (VIDEO_AD_URL) {
+        videoEl.src = VIDEO_AD_URL;
+        videoEl.classList.remove("hidden");
+        slotEl.classList.add("hidden");
+        videoEl.play().catch(() => {});
+      } else {
+        videoEl.pause();
+        videoEl.removeAttribute("src");
+        videoEl.classList.add("hidden");
+        slotEl.classList.remove("hidden");
+        slotEl.dataset.mounted = "0";
+        mountAdsterra("rewardAdSlot");
+      }
+
+      const btn = document.getElementById("claimBtn");
+      const txt = document.getElementById("adTimer");
+      btn.disabled = true;
+      btn.textContent = "Claim 0 AdCoins";
+      txt.textContent = `Watched: 0s / ${adTargetSec}s`;
+
       clearInterval(adTimer);
       adTimer = setInterval(() => {
-        left -= 1;
-        if (left > 0) timerTxt.textContent = `Please wait ${left}s...`;
-        else {
-          clearInterval(adTimer);
-          timerTxt.textContent = "Ad complete! Claim your reward.";
-          claimBtn.disabled = false;
-        }
+        adWatchedSec = Math.min(adTargetSec, adWatchedSec + 1);
+        txt.textContent = `Watched: ${adWatchedSec}s / ${adTargetSec}s`;
+        btn.disabled = false;
+        btn.textContent = `Claim +${adWatchedSec} AdCoins`;
+        if (adWatchedSec >= adTargetSec) clearInterval(adTimer);
       }, 1000);
+
       document.getElementById("adOverlay").classList.add("open");
     }
 
     function closeAdOverlay() {
       clearInterval(adTimer);
+      const videoEl = document.getElementById("rewardVideoAd");
+      videoEl.pause();
       document.getElementById("adOverlay").classList.remove("open");
-      if (pausedByAd) {
+      if (pausedByAd && !musicOn) {
         pausedByAd = false;
-        musicEnabled = true;
+        musicOn = true;
         startMusic();
         updateMusicBtn();
       }
     }
 
     async function claimReward() {
-      const res = await fetch("/api/reward-ad", { method: "POST" });
+      const sec = Math.max(1, adWatchedSec);
+      const res = await fetch("/api/reward-ad", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ seconds: sec }),
+      });
       const data = await res.json();
       if (res.ok && data.ok) {
         currentUser = data.user;
-        renderUserUI();
+        renderUser();
         playSfx(920, 0.14);
-        showToast("+25 Coins claimed!");
+        toast(`+${data.reward} AdCoins claimed (${data.seconds}s)`);
       }
       closeAdOverlay();
     }
 
     document.addEventListener("DOMContentLoaded", () => {
-      renderUserUI();
-      hydrateFeedText();
-      mountPermanentBanner();
-      if (!currentUser) openAuthModal({ switching: false });
+      document.querySelectorAll("#feedList .post").forEach((el, i) => {
+        if (POSTS[i]) el.querySelector(".body").textContent = POSTS[i].content;
+      });
+      renderUser();
+      updateMusicBtn();
+      mountAdsterra("permanentBannerSlot");
+      if (currentUser) loadDms();
+      if (!currentUser) openAuthModal(false);
     });
   </script>
 </body>
