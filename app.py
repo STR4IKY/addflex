@@ -126,27 +126,18 @@ def init_db():
     )
     cur.execute(
         """
-        CREATE TABLE IF NOT EXISTS photos (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id TEXT NOT NULL,
-            caption TEXT NOT NULL,
-            size_kb INTEGER NOT NULL,
-            boosted_until INTEGER NOT NULL DEFAULT 0,
-            created_ts INTEGER NOT NULL
-        )
-        """
-    )
-    cur.execute(
-        """
         CREATE TABLE IF NOT EXISTS posts (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             author_user_id TEXT NOT NULL,
             content TEXT NOT NULL,
+            image_url TEXT DEFAULT '',
             created_ts INTEGER NOT NULL,
             updated_ts INTEGER NOT NULL
         )
         """
     )
+    ensure_column(conn, "posts", "image_url", "TEXT DEFAULT ''")
+
     cur.execute(
         """
         CREATE TABLE IF NOT EXISTS comments (
@@ -212,15 +203,15 @@ def is_owner_handle_str(h: str) -> bool:
     return (h or "").strip().lower() == OWNER_HANDLE.lower()
 
 
-def sanitize_logo(url: str) -> str:
+def sanitize_image(url: str, allow_default: bool = True) -> str:
     val = (url or "").strip()
     if not val:
-        return "/static/logo.png"
+        return "/static/logo.png" if allow_default else ""
     if val.startswith("/static/") or val.startswith("https://") or val.startswith("http://"):
         return val[:300]
-    if val.startswith("data:image/") and len(val) <= 350_000:
+    if val.startswith("data:image/") and len(val) <= 450_000:
         return val
-    return "/static/logo.png"
+    return "/static/logo.png" if allow_default else ""
 
 
 def serialize_user(row, is_verified_owner: bool):
@@ -231,7 +222,7 @@ def serialize_user(row, is_verified_owner: bool):
         "user_id": row["user_id"],
         "display_name": "" if owner_h else row["display_name"],
         "handle": row["handle"],
-        "logo_url": sanitize_logo(row["logo_url"] if "logo_url" in row.keys() else "/static/logo.png"),
+        "logo_url": sanitize_image(row["logo_url"] if "logo_url" in row.keys() else "/static/logo.png", True),
         "active_tag": row["active_tag"] if "active_tag" in row.keys() else "Rookie",
         "balance": row["balance"],
         "escrow": row["escrow"],
@@ -272,6 +263,38 @@ def reaction_counts(conn, target_type: str, target_id: int, current_user_id: str
     dislikes = sum(1 for r in rows if r["kind"] == "dislike")
     mine = next((r["kind"] for r in rows if r["user_id"] == current_user_id), "")
     return likes, dislikes, mine
+
+
+def build_comment_tree(raw_comments, user_map, conn, current_uid):
+    nodes = {}
+    roots = []
+    for c in raw_comments:
+        cu = user_map.get(c["author_user_id"])
+        c_likes, c_dislikes, c_mine = reaction_counts(conn, "comment", c["id"], current_uid)
+        nodes[c["id"]] = {
+            "id": c["id"],
+            "post_id": c["post_id"],
+            "parent_comment_id": c["parent_comment_id"],
+            "author_user_id": c["author_user_id"],
+            "author_name": "OWNER" if (cu and is_owner_handle_str(cu["handle"])) else (cu["display_name"] if cu else "Member"),
+            "author_logo": sanitize_image(cu["logo_url"] if cu else "/static/logo.png", True),
+            "is_owner": bool(cu and is_owner_handle_str(cu["handle"])),
+            "content": c["content"],
+            "edited": c["updated_ts"] > c["created_ts"],
+            "can_edit": current_uid == c["author_user_id"],
+            "likes": c_likes,
+            "dislikes": c_dislikes,
+            "my_reaction": c_mine,
+            "replies": [],
+        }
+    for c in raw_comments:
+        node = nodes[c["id"]]
+        pid = c["parent_comment_id"]
+        if pid and pid in nodes:
+            nodes[pid]["replies"].append(node)
+        else:
+            roots.append(node)
+    return roots
 
 
 def build_state_payload(session_info):
@@ -324,7 +347,7 @@ def build_state_payload(session_info):
     leaderboard = [
         {
             "display_name": r["display_name"] or r["user_id"],
-            "logo_url": sanitize_logo(r["logo_url"] if "logo_url" in r.keys() else "/static/logo.png"),
+            "logo_url": sanitize_image(r["logo_url"] if "logo_url" in r.keys() else "/static/logo.png", True),
             "active_tag": r["active_tag"] if "active_tag" in r.keys() else "Rookie",
             "score": r["score"],
             "balance": r["balance"],
@@ -334,78 +357,30 @@ def build_state_payload(session_info):
     ]
     king_name = leaderboard[0]["display_name"] if leaderboard else ""
 
-    now = int(time.time())
-    photos = []
-    for p in conn.execute(
-        "SELECT * FROM photos ORDER BY CASE WHEN boosted_until > ? THEN 1 ELSE 0 END DESC, id DESC LIMIT 25",
-        (now,),
-    ).fetchall():
-        u = user_map.get(p["user_id"])
-        photos.append(
-            {
-                "id": p["id"],
-                "handle": u["handle"] if u else "unknown",
-                "display_name": "" if (u and is_owner_handle_str(u["handle"])) else (u["display_name"] if u else "unknown"),
-                "is_owner": bool(u and is_owner_handle_str(u["handle"])),
-                "caption": p["caption"],
-                "size_kb": p["size_kb"],
-                "boosted": p["boosted_until"] > now,
-            }
-        )
-
     posts = []
     for po in conn.execute("SELECT * FROM posts ORDER BY id DESC LIMIT 30").fetchall():
         au = user_map.get(po["author_user_id"])
         p_likes, p_dislikes, p_mine = reaction_counts(conn, "post", po["id"], current_uid)
-
         raw_comments = conn.execute(
             "SELECT * FROM comments WHERE post_id = ? ORDER BY id ASC",
             (po["id"],),
         ).fetchall()
-        replies_by_parent = {}
-        top_comments = []
-        for c in raw_comments:
-            cu = user_map.get(c["author_user_id"])
-            c_likes, c_dislikes, c_mine = reaction_counts(conn, "comment", c["id"], current_uid)
-            item = {
-                "id": c["id"],
-                "post_id": c["post_id"],
-                "parent_comment_id": c["parent_comment_id"],
-                "author_user_id": c["author_user_id"],
-                "author_name": "OWNER" if (cu and is_owner_handle_str(cu["handle"])) else (cu["display_name"] if cu else "Member"),
-                "author_logo": sanitize_logo(cu["logo_url"] if cu else "/static/logo.png"),
-                "is_owner": bool(cu and is_owner_handle_str(cu["handle"])),
-                "content": c["content"],
-                "edited": c["updated_ts"] > c["created_ts"],
-                "can_edit": current_uid == c["author_user_id"],
-                "likes": c_likes,
-                "dislikes": c_dislikes,
-                "my_reaction": c_mine,
-                "replies": [],
-            }
-            if c["parent_comment_id"]:
-                replies_by_parent.setdefault(c["parent_comment_id"], []).append(item)
-            else:
-                top_comments.append(item)
-
-        for tc in top_comments:
-            tc["replies"] = replies_by_parent.get(tc["id"], [])
-
         posts.append(
             {
                 "id": po["id"],
                 "author_user_id": po["author_user_id"],
                 "author_name": "OWNER" if (au and is_owner_handle_str(au["handle"])) else (au["display_name"] if au else "Member"),
-                "author_logo": sanitize_logo(au["logo_url"] if au else "/static/logo.png"),
+                "author_logo": sanitize_image(au["logo_url"] if au else "/static/logo.png", True),
                 "author_tag": au["active_tag"] if au else "Rookie",
                 "is_owner": bool(au and is_owner_handle_str(au["handle"])),
                 "content": po["content"],
+                "image_url": sanitize_image(po["image_url"] if "image_url" in po.keys() else "", False),
                 "edited": po["updated_ts"] > po["created_ts"],
                 "can_edit": current_uid == po["author_user_id"],
                 "likes": p_likes,
                 "dislikes": p_dislikes,
                 "my_reaction": p_mine,
-                "comments": top_comments,
+                "comments": build_comment_tree(raw_comments, user_map, conn, current_uid),
             }
         )
 
@@ -424,7 +399,6 @@ def build_state_payload(session_info):
         "titles": titles,
         "auctions": auctions,
         "leaderboard": leaderboard,
-        "photos": photos,
         "posts": posts,
         "ledger": ledger,
     }
@@ -448,7 +422,6 @@ HTML_PAGE = """<!doctype html>
       --green: #16a34a;
       --orange: #ea580c;
       --red: #dc2626;
-      --gold: #eab308;
       --border: rgba(255,255,255,0.13);
     }
     * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
@@ -529,6 +502,7 @@ HTML_PAGE = """<!doctype html>
     .btn-orange { background: linear-gradient(180deg, #fb923c 0%, #c2410c 100%); box-shadow: 0 4px 0 #7c2d12, 0 8px 18px rgba(234,88,12,0.35); }
     .btn-red { background: linear-gradient(180deg, #ef4444 0%, #b91c1c 100%); box-shadow: 0 4px 0 #7f1d1d, 0 8px 18px rgba(220,38,38,0.35); }
     .btn-ghost { background: var(--card2); border: 1px solid var(--border); box-shadow: 0 3px 0 rgba(0,0,0,0.45); }
+    .btn-active { outline: 2px solid #60a5fa; background: rgba(37,99,235,0.35); }
     .btn-sm { padding: 6px 10px; font-size: 12px; border-radius: 9px; }
     .btn-8-3d {
       background: linear-gradient(180deg, #60a5fa 0%, #2563eb 60%, #1e3a8a 100%);
@@ -543,7 +517,7 @@ HTML_PAGE = """<!doctype html>
     .card h2 { margin: 0 0 12px; font-size: 18px; }
     .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
     .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
-    input, textarea {
+    input {
       background: var(--card2); color: var(--text); border: 1px solid var(--border);
       border-radius: 11px; padding: 10px 12px; font-size: 14px; outline: none; font-family: inherit;
     }
@@ -556,15 +530,21 @@ HTML_PAGE = """<!doctype html>
     th, td { text-align: left; padding: 8px 6px; border-bottom: 1px solid var(--border); white-space: nowrap; }
     th { color: var(--muted); font-size: 12px; }
     .post-box { background: var(--card2); border: 1px solid var(--border); border-radius: 14px; padding: 12px; margin-bottom: 12px; }
-    .comment-box { margin-top: 8px; padding: 8px 10px; border-left: 2px solid #3b82f6; background: rgba(15,23,42,0.55); border-radius: 8px; }
-    .reply-box { margin-top: 6px; margin-left: 18px; padding: 6px 9px; border-left: 2px solid #fb923c; background: rgba(30,41,59,0.55); border-radius: 8px; }
+    .post-img { margin-top: 8px; max-height: 320px; max-width: 100%; border-radius: 12px; object-fit: cover; display: block; }
+    .comment-node { margin-top: 8px; padding: 8px 10px; border-left: 2px solid #3b82f6; background: rgba(15,23,42,0.58); border-radius: 8px; }
+    .comment-children { margin-left: 14px; }
     .ad-overlay, .modal-backdrop {
-      position: fixed; inset: 0; background: rgba(2,6,23,0.88);
+      position: fixed; inset: 0; background: rgba(2,6,23,0.9);
       display: none; align-items: center; justify-content: center; padding: 16px; z-index: 60;
     }
     .ad-box, .modal {
       width: 100%; max-width: 460px; background: var(--card); border: 1px solid var(--border);
       border-radius: 20px; padding: 22px;
+    }
+    .ad-slot {
+      min-height: 150px; border: 1px dashed rgba(255,255,255,0.28); border-radius: 14px;
+      display: flex; align-items: center; justify-content: center; padding: 14px;
+      background: rgba(15,23,42,0.75); margin: 12px 0;
     }
     .modal label { display: block; font-size: 13px; color: var(--muted); margin: 10px 0 4px; }
     .modal input { width: 100%; }
@@ -599,7 +579,7 @@ HTML_PAGE = """<!doctype html>
         <div class="logo-pill"><img src="/static/logo.png" alt="AddFlex Logo" /></div>
         <div>
           <h1>AddFlex Arena</h1>
-          <small>ADCON &bull; 1s = 1 ADCON &bull; Min Tag 2000 &bull; {{ season }}</small>
+          <small>ADCON &bull; Real Ad Reward &bull; Min Tag 2000 &bull; {{ season }}</small>
         </div>
       </div>
       <div class="row" id="headerActions"></div>
@@ -616,14 +596,14 @@ HTML_PAGE = """<!doctype html>
         </div>
         <div class="row">
           <button class="btn btn-green" onclick="claimDaily()">Daily (+250)</button>
-          <button class="btn btn-orange" onclick="startAdFlow()">Watch Ad (1s=1)</button>
+          <button class="btn btn-orange" onclick="startAdFlow()">Watch Ad</button>
           <button class="btn" onclick="setRoom('room_1')">Join room_1</button>
           <button class="btn btn-red" onclick="setRoom('')">Leave Room</button>
         </div>
       </div>
 
       <div class="row" style="margin-top:12px;">
-        <input id="logoUrlInp" placeholder="Logo URL ya image file upload..." style="flex:1;min-width:190px;" />
+        <input id="logoUrlInp" placeholder="Logo URL or upload image..." style="flex:1;min-width:190px;" />
         <input id="logoFileInp" type="file" accept="image/*" style="max-width:210px;" />
         <button class="btn btn-ghost btn-sm" onclick="saveLogo()">Save Logo</button>
       </div>
@@ -674,57 +654,47 @@ HTML_PAGE = """<!doctype html>
     </section>
 
     <section class="card tab-panel" data-tab="feed">
-      <h2>Social Arena (Edit / Delete / Like / Dislike / Reply)</h2>
+      <h2>Social Arena (Posts, Photos, Edit/Delete, Nested Replies)</h2>
       <div class="row" style="margin-bottom:12px;">
-        <input id="postInput" placeholder="Kuch flex ya comment likho..." style="flex:1;min-width:200px;" />
+        <input id="postInput" placeholder="Write a post or flex..." style="flex:1;min-width:200px;" />
+        <input id="postFileInp" type="file" accept="image/*" style="max-width:210px;" />
         <button class="btn btn-green" onclick="createPost()">Post</button>
       </div>
       <div id="postsList">Loading...</div>
     </section>
 
-    <div class="grid">
-      <section class="card tab-panel" data-tab="feed">
-        <h2>Photo Upload &amp; Feed (&le;400 KB)</h2>
-        <div class="row" style="margin-bottom:12px;">
-          <input id="photoCaption" placeholder="Caption..." style="flex:1;min-width:150px;" />
-          <input id="photoKb" type="number" value="220" min="10" max="400" style="width:90px;" />
-          <button class="btn btn-green" onclick="uploadPhoto()">Upload</button>
+    <section class="card tab-panel" data-tab="ledger">
+      <div class="row" style="justify-content:space-between;margin-bottom:10px;">
+        <h2 style="margin:0;">Ledger</h2>
+        <button class="btn btn-ghost btn-sm" id="ledgerToggleBtn" onclick="toggleLedger()">Open Ledger</button>
+      </div>
+      <div id="ledgerContainer" style="display:none;">
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Kind</th><th>Delta</th><th>Bal</th><th>Note</th></tr></thead>
+            <tbody id="ledgerBody"><tr><td colspan="4">Closed</td></tr></tbody>
+          </table>
         </div>
-        <div id="photosList">Loading...</div>
-      </section>
-
-      <section class="card tab-panel" data-tab="ledger">
-        <div class="row" style="justify-content:space-between;margin-bottom:10px;">
-          <h2 style="margin:0;">Ledger</h2>
-          <button class="btn btn-ghost btn-sm" id="ledgerToggleBtn" onclick="toggleLedger()">Open Ledger</button>
-        </div>
-        <div id="ledgerContainer" style="display:none;">
-          <div class="table-wrap">
-            <table>
-              <thead><tr><th>Kind</th><th>Delta</th><th>Bal</th><th>Note</th></tr></thead>
-              <tbody id="ledgerBody"><tr><td colspan="4">Closed</td></tr></tbody>
-            </table>
-          </div>
-        </div>
-      </section>
-    </div>
+      </div>
+    </section>
   </div>
 
   <nav class="mobile-nav" aria-label="Mobile Navigation">
     <button class="active" data-nav="arena" onclick="switchMobileTab('arena')">Arena</button>
     <button data-nav="market" onclick="switchMobileTab('market')">Market</button>
-    <button data-nav="feed" onclick="switchMobileTab('feed')">Feed</button>
+    <button data-nav="feed" onclick="switchMobileTab('feed')">Social</button>
     <button data-nav="ledger" onclick="switchMobileTab('ledger')">Ledger</button>
   </nav>
 
   <div class="ad-overlay" id="adOverlay">
     <div class="ad-box">
-      <h2 style="margin-top:0;">Sponsor Ad Playing...</h2>
-      <p style="color:var(--muted);">BG sound paused. Jitni der dekhoge utni ADCON (1s = 1).</p>
-      <div style="font-size:44px;font-weight:900;margin:12px 0;" id="adElapsed">0s</div>
+      <h2 style="margin-top:0;">Sponsor Ad</h2>
+      <p style="color:var(--muted);">Background music is paused while the ad plays.</p>
+      <div class="ad-slot" id="realAdContainer">
+        <span>Real Ad Slot Ready (hidden timer tracking watch duration)</span>
+      </div>
       <div class="row" style="justify-content:center;">
-        <button class="btn btn-green" id="adClaimBtn" disabled onclick="finishAdClaim()">Claim ADCON</button>
-        <button class="btn btn-red" onclick="cancelAdFlow()">Close</button>
+        <button class="btn btn-green" onclick="finishAdFlow()">Done / Close Ad</button>
       </div>
     </div>
   </div>
@@ -732,11 +702,11 @@ HTML_PAGE = """<!doctype html>
   <div class="modal-backdrop" id="createIdModal">
     <div class="modal">
       <h2 style="margin-top:0;">Create / Rejoin ID</h2>
-      <p style="color:var(--muted);font-size:13px;">Ek handle ka doosra account nahi ban sakta. Same User ID + Name + Handle daalne par usi device/ID mein join ho jaoge.</p>
+      <p style="color:var(--muted);font-size:13px;">One handle cannot create a second account. Enter the exact same User ID, Display Name, and Handle on another device to rejoin.</p>
       <label>User ID</label>
-      <input id="inpUserId" placeholder="e.g. straiky_player" />
-      <label>Display Name (owner handle par hide hoga)</label>
-      <input id="inpName" placeholder="Your Name" />
+      <input id="inpUserId" placeholder="User ID" />
+      <label>Display Name (hidden for owner handle)</label>
+      <input id="inpName" placeholder="Display Name" />
       <label>Handle</label>
       <input id="inpHandle" placeholder="your_handle" />
       <label>Logo URL (optional)</label>
@@ -754,23 +724,22 @@ HTML_PAGE = """<!doctype html>
   <script>
     const OWNER_HANDLE = "{{ owner_handle }}";
     let audioCtx = null, bgTimer = null, bgEnabled = false, adPausedBg = false;
-    let adInterval = null, adSeconds = 0, ledgerOpen = false;
+    let adStartMs = 0, ledgerOpen = false;
 
     function playClickSfx(kind = "tap") {
       try {
         audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
         if (audioCtx.state === "suspended") audioCtx.resume();
+        const now = audioCtx.currentTime;
         const osc = audioCtx.createOscillator();
         const gain = audioCtx.createGain();
         osc.type = kind === "coin" ? "sine" : "triangle";
-        const f0 = kind === "coin" ? 660 : 340;
-        const f1 = kind === "coin" ? 990 : 520;
-        osc.frequency.setValueAtTime(f0, audioCtx.currentTime);
-        osc.frequency.exponentialRampToValueAtTime(f1, audioCtx.currentTime + 0.08);
-        gain.gain.setValueAtTime(0.06, audioCtx.currentTime);
-        gain.gain.exponentialRampToValueAtTime(0.0001, audioCtx.currentTime + 0.11);
+        osc.frequency.setValueAtTime(kind === "coin" ? 587.33 : 320, now);
+        osc.frequency.exponentialRampToValueAtTime(kind === "coin" ? 1174.66 : 560, now + 0.09);
+        gain.gain.setValueAtTime(0.065, now);
+        gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.13);
         osc.connect(gain); gain.connect(audioCtx.destination);
-        osc.start(); osc.stop(audioCtx.currentTime + 0.12);
+        osc.start(now); osc.stop(now + 0.14);
       } catch {}
     }
 
@@ -782,20 +751,36 @@ HTML_PAGE = """<!doctype html>
       if (bgTimer) return;
       try {
         audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
-        const notes = [220, 277.18, 329.63, 277.18];
-        let idx = 0;
+        const chords = [
+          [220.0, 261.63, 329.63, 440.0],
+          [174.61, 220.0, 261.63, 349.23],
+          [196.0, 246.94, 293.66, 392.0],
+          [220.0, 329.63, 392.0, 493.88],
+        ];
+        let step = 0;
         bgTimer = setInterval(() => {
           if (!bgEnabled || adPausedBg || !audioCtx) return;
           if (audioCtx.state === "suspended") audioCtx.resume();
-          const osc = audioCtx.createOscillator();
-          const gain = audioCtx.createGain();
-          osc.type = "triangle";
-          osc.frequency.value = notes[idx++ % notes.length];
-          gain.gain.setValueAtTime(0.022, audioCtx.currentTime);
-          gain.gain.exponentialRampToValueAtTime(0.0001, audioCtx.currentTime + 0.45);
-          osc.connect(gain); gain.connect(audioCtx.destination);
-          osc.start(); osc.stop(audioCtx.currentTime + 0.48);
-        }, 550);
+          const now = audioCtx.currentTime;
+          const ch = chords[Math.floor(step / 4) % chords.length];
+          const arpFreq = ch[step % ch.length];
+          const bassFreq = ch[0] / 2;
+
+          [arpFreq, bassFreq].forEach((freq, i) => {
+            const osc = audioCtx.createOscillator();
+            const filter = audioCtx.createBiquadFilter();
+            const gain = audioCtx.createGain();
+            osc.type = i === 0 ? "sine" : "triangle";
+            osc.frequency.setValueAtTime(freq, now);
+            filter.type = "lowpass";
+            filter.frequency.setValueAtTime(i === 0 ? 1400 : 420, now);
+            gain.gain.setValueAtTime(i === 0 ? 0.025 : 0.032, now);
+            gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.42);
+            osc.connect(filter); filter.connect(gain); gain.connect(audioCtx.destination);
+            osc.start(now); osc.stop(now + 0.44);
+          });
+          step += 1;
+        }, 340);
       } catch {}
     }
 
@@ -803,7 +788,7 @@ HTML_PAGE = """<!doctype html>
       bgEnabled = !bgEnabled;
       if (bgEnabled) startBgSound();
       renderHeaderActions(window._lastState?.user);
-      toast(bgEnabled ? "BG Sound ON" : "BG Sound OFF");
+      toast(bgEnabled ? "Music ON" : "Music OFF");
     }
 
     function toggleLedger() {
@@ -836,8 +821,8 @@ HTML_PAGE = """<!doctype html>
       });
       const text = await res.text();
       let data;
-      try { data = JSON.parse(text); } catch { throw new Error("Non-JSON response from server"); }
-      if (!res.ok || data.ok === false) throw new Error(data.error || "Request failed");
+      try { data = JSON.parse(text); } catch { throw new Error("Non-JSON response from server."); }
+      if (!res.ok || data.ok === false) throw new Error(data.error || "Request failed.");
       return data;
     }
 
@@ -845,7 +830,7 @@ HTML_PAGE = """<!doctype html>
     function esc(s) { return String(s || "").replace(/[&<>"']/g, m => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[m])); }
 
     function renderHeaderActions(u) {
-      const soundBtn = `<button class="btn btn-ghost" onclick="toggleBgSound()">${bgEnabled ? "Sound: ON" : "Sound: OFF"}</button>`;
+      const soundBtn = `<button class="btn btn-ghost" onclick="toggleBgSound()">${bgEnabled ? "Music: ON" : "Music: OFF"}</button>`;
       if (!u) {
         document.getElementById("headerActions").innerHTML = soundBtn + `<button class="btn" onclick="modalShow()">Create ID</button>`;
         return;
@@ -853,6 +838,32 @@ HTML_PAGE = """<!doctype html>
       const owner8 = u.is_verified_owner ? `<button class="btn btn-8-3d" title="Owner Secret +500 ADCON" onclick="claimOwner8()">8</button>` : "";
       const switchBtn = `<button class="btn btn-ghost" onclick="logout()">Switch ID</button>`;
       document.getElementById("headerActions").innerHTML = soundBtn + owner8 + switchBtn;
+    }
+
+    function renderComments(list, postId) {
+      return (list || []).map(c => `
+        <div class="comment-node">
+          <div class="row" style="justify-content:space-between;">
+            <div class="row" style="gap:6px;">
+              <img class="avatar-sm" src="${esc(c.author_logo)}" alt="" />
+              ${c.is_owner ? '<span class="badge-owner-3d">OWNER</span>' : `<b>${esc(c.author_name)}</b>`}
+              ${c.edited ? '<small style="color:var(--muted);">(edited)</small>' : ''}
+            </div>
+            ${c.can_edit ? `<div class="row" style="gap:5px;">
+              <button class="btn btn-ghost btn-sm" onclick="editItem('comment', ${c.id})">Edit</button>
+              <button class="btn btn-red btn-sm" onclick="deleteItem('comment', ${c.id})">Delete</button>
+            </div>` : ''}
+          </div>
+          <div style="margin:5px 0;">${esc(c.content)}</div>
+          <div class="row" style="gap:5px;">
+            <button class="btn btn-ghost btn-sm ${c.my_reaction === 'like' ? 'btn-active' : ''}" onclick="reactItem('comment', ${c.id}, 'like')">Like (${c.likes})</button>
+            <button class="btn btn-ghost btn-sm ${c.my_reaction === 'dislike' ? 'btn-active' : ''}" onclick="reactItem('comment', ${c.id}, 'dislike')">Dislike (${c.dislikes})</button>
+            <input id="r-inp-${c.id}" placeholder="Reply..." style="width:140px;padding:5px 8px;font-size:12px;" />
+            <button class="btn btn-ghost btn-sm" onclick="addComment(${postId}, ${c.id})">Reply</button>
+          </div>
+          <div class="comment-children">${renderComments(c.replies, postId)}</div>
+        </div>
+      `).join("");
     }
 
     function renderState(s) {
@@ -921,68 +932,17 @@ HTML_PAGE = """<!doctype html>
               <button class="btn btn-red btn-sm" onclick="deleteItem('post', ${po.id})">Delete</button>
             </div>` : ''}
           </div>
-          <div style="margin:8px 0;" id="post-text-${po.id}">${esc(po.content)}</div>
-          <div class="row" style="gap:6px;">
-            <button class="btn btn-ghost btn-sm" onclick="reactItem('post', ${po.id}, 'like')">Like (${po.likes})</button>
-            <button class="btn btn-ghost btn-sm" onclick="reactItem('post', ${po.id}, 'dislike')">Dislike (${po.dislikes})</button>
+          <div style="margin:8px 0;">${esc(po.content)}</div>
+          ${po.image_url ? `<img class="post-img" src="${esc(po.image_url)}" alt="Post image" />` : ''}
+          <div class="row" style="gap:6px;margin-top:8px;">
+            <button class="btn btn-ghost btn-sm ${po.my_reaction === 'like' ? 'btn-active' : ''}" onclick="reactItem('post', ${po.id}, 'like')">Like (${po.likes})</button>
+            <button class="btn btn-ghost btn-sm ${po.my_reaction === 'dislike' ? 'btn-active' : ''}" onclick="reactItem('post', ${po.id}, 'dislike')">Dislike (${po.dislikes})</button>
             <input id="c-inp-${po.id}" placeholder="Write comment..." style="flex:1;min-width:140px;padding:6px 10px;" />
             <button class="btn btn-sm" onclick="addComment(${po.id}, null)">Comment</button>
           </div>
-          ${(po.comments || []).map(c => `
-            <div class="comment-box">
-              <div class="row" style="justify-content:space-between;">
-                <div class="row" style="gap:6px;">
-                  <img class="avatar-sm" src="${esc(c.author_logo)}" alt="" />
-                  ${c.is_owner ? '<span class="badge-owner-3d">OWNER</span>' : `<b>${esc(c.author_name)}</b>`}
-                  ${c.edited ? '<small style="color:var(--muted);">(edited)</small>' : ''}
-                </div>
-                ${c.can_edit ? `<div class="row" style="gap:5px;">
-                  <button class="btn btn-ghost btn-sm" onclick="editItem('comment', ${c.id})">Edit</button>
-                  <button class="btn btn-red btn-sm" onclick="deleteItem('comment', ${c.id})">Delete</button>
-                </div>` : ''}
-              </div>
-              <div style="margin:5px 0;">${esc(c.content)}</div>
-              <div class="row" style="gap:5px;">
-                <button class="btn btn-ghost btn-sm" onclick="reactItem('comment', ${c.id}, 'like')">Like (${c.likes})</button>
-                <button class="btn btn-ghost btn-sm" onclick="reactItem('comment', ${c.id}, 'dislike')">Dislike (${c.dislikes})</button>
-                <input id="r-inp-${c.id}" placeholder="Reply..." style="width:140px;padding:5px 8px;font-size:12px;" />
-                <button class="btn btn-ghost btn-sm" onclick="addComment(${po.id}, ${c.id})">Reply</button>
-              </div>
-              ${(c.replies || []).map(r => `
-                <div class="reply-box">
-                  <div class="row" style="justify-content:space-between;">
-                    <div class="row" style="gap:6px;">
-                      <img class="avatar-sm" src="${esc(r.author_logo)}" alt="" />
-                      ${r.is_owner ? '<span class="badge-owner-3d">OWNER</span>' : `<b>${esc(r.author_name)}</b>`}
-                      ${r.edited ? '<small style="color:var(--muted);">(edited)</small>' : ''}
-                    </div>
-                    ${r.can_edit ? `<div class="row" style="gap:5px;">
-                      <button class="btn btn-ghost btn-sm" onclick="editItem('comment', ${r.id})">Edit</button>
-                      <button class="btn btn-red btn-sm" onclick="deleteItem('comment', ${r.id})">Delete</button>
-                    </div>` : ''}
-                  </div>
-                  <div style="margin:4px 0;">${esc(r.content)}</div>
-                  <div class="row" style="gap:5px;">
-                    <button class="btn btn-ghost btn-sm" onclick="reactItem('comment', ${r.id}, 'like')">Like (${r.likes})</button>
-                    <button class="btn btn-ghost btn-sm" onclick="reactItem('comment', ${r.id}, 'dislike')">Dislike (${r.dislikes})</button>
-                  </div>
-                </div>
-              `).join("")}
-            </div>
-          `).join("")}
+          ${renderComments(po.comments, po.id)}
         </div>
       `).join("") || `<div style="color:var(--muted);">No posts yet.</div>`;
-
-      document.getElementById("photosList").innerHTML = s.photos.map(p => `
-        <div style="padding:10px 0;border-bottom:1px solid var(--border);display:flex;justify-content:space-between;gap:10px;align-items:center;">
-          <div>
-            ${p.boosted ? '<span class="badge-king">BOOSTED</span> ' : ''}
-            <b>${p.is_owner ? '<span class="badge-owner-3d">OWNER</span>' : esc(p.display_name || p.handle)}</b>: ${esc(p.caption)}
-            <small style="color:var(--muted);">(${p.size_kb} KB)</small>
-          </div>
-          <button class="btn btn-ghost btn-sm" onclick="boostPhoto(${p.id})">Boost (50)</button>
-        </div>
-      `).join("") || `<div style="color:var(--muted);">No photos</div>`;
 
       document.getElementById("ledgerBody").innerHTML = s.ledger.map(l => `
         <tr>
@@ -1004,40 +964,31 @@ HTML_PAGE = """<!doctype html>
 
     function startAdFlow() {
       adPausedBg = true;
-      adSeconds = 0;
-      const overlay = document.getElementById("adOverlay");
-      const elapsedEl = document.getElementById("adElapsed");
-      const btn = document.getElementById("adClaimBtn");
-      btn.disabled = true;
-      btn.textContent = "Claim 0 ADCON";
-      elapsedEl.textContent = "0s";
-      overlay.style.display = "flex";
-      clearInterval(adInterval);
-      adInterval = setInterval(() => {
-        adSeconds += 1;
-        elapsedEl.textContent = adSeconds + "s";
-        btn.disabled = adSeconds < 3;
-        btn.textContent = `Claim +${adSeconds} ADCON`;
-      }, 1000);
+      adStartMs = Date.now();
+      document.getElementById("adOverlay").style.display = "flex";
     }
 
-    function cancelAdFlow() {
-      clearInterval(adInterval);
-      adPausedBg = false;
-      document.getElementById("adOverlay").style.display = "none";
-    }
-
-    async function finishAdClaim() {
-      clearInterval(adInterval);
-      const sec = Math.max(1, Math.min(60, adSeconds));
+    async function finishAdFlow() {
+      const elapsedSec = Math.max(1, Math.min(60, Math.round((Date.now() - (adStartMs || Date.now())) / 1000)));
       document.getElementById("adOverlay").style.display = "none";
       adPausedBg = false;
       try {
-        const data = await api("/api/ad", { method: "POST", body: JSON.stringify({ seconds: sec }) });
+        const data = await api("/api/ad", { method: "POST", body: JSON.stringify({ seconds: elapsedSec }) });
         playClickSfx("coin");
         renderState(data);
-        toast(`+${sec} ADCON credited!`);
+        toast(`Ad reward: +${elapsedSec} ADCON`);
       } catch (err) { toast(err.message, true); }
+    }
+
+    async function fileToDataUrl(file, maxBytes = 350 * 1024) {
+      if (!file) return "";
+      if (file.size > maxBytes) throw new Error("Image file must be <= 350 KB.");
+      return await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result);
+        reader.onerror = reject;
+        reader.readAsDataURL(file);
+      });
     }
 
     async function loadState() {
@@ -1055,7 +1006,7 @@ HTML_PAGE = """<!doctype html>
         };
         playClickSfx("coin");
         renderState(await api("/api/create-id", { method: "POST", body: JSON.stringify(body) }));
-        toast("Arena ready!");
+        toast("Arena ready.");
       } catch (err) { toast(err.message, true); }
     }
 
@@ -1063,27 +1014,22 @@ HTML_PAGE = """<!doctype html>
       try {
         let logo_url = document.getElementById("logoUrlInp").value.trim();
         const file = document.getElementById("logoFileInp").files[0];
-        if (file) {
-          if (file.size > 250 * 1024) return toast("Logo file <= 250 KB rakho.", true);
-          logo_url = await new Promise((resolve, reject) => {
-            const reader = new FileReader();
-            reader.onload = () => resolve(reader.result);
-            reader.onerror = reject;
-            reader.readAsDataURL(file);
-          });
-        }
+        if (file) logo_url = await fileToDataUrl(file, 250 * 1024);
         renderState(await api("/api/profile/logo", { method: "POST", body: JSON.stringify({ logo_url }) }));
-        toast("ID Logo updated!");
+        toast("ID logo updated.");
       } catch (err) { toast(err.message, true); }
     }
 
     async function createPost() {
       try {
         const content = document.getElementById("postInput").value.trim();
-        if (!content) return;
-        renderState(await api("/api/posts", { method: "POST", body: JSON.stringify({ content }) }));
+        const file = document.getElementById("postFileInp").files[0];
+        const image_url = file ? await fileToDataUrl(file, 350 * 1024) : "";
+        if (!content && !image_url) return;
+        renderState(await api("/api/posts", { method: "POST", body: JSON.stringify({ content: content || "Flex", image_url }) }));
         document.getElementById("postInput").value = "";
-        toast("Posted!");
+        document.getElementById("postFileInp").value = "";
+        toast("Posted.");
       } catch (err) { toast(err.message, true); }
     }
 
@@ -1093,24 +1039,24 @@ HTML_PAGE = """<!doctype html>
         const content = (inp?.value || "").trim();
         if (!content) return;
         renderState(await api("/api/comments", { method: "POST", body: JSON.stringify({ post_id, parent_comment_id, content }) }));
-        toast(parent_comment_id ? "Reply added!" : "Comment added!");
+        toast(parent_comment_id ? "Reply posted." : "Comment posted.");
       } catch (err) { toast(err.message, true); }
     }
 
     async function editItem(kind, id) {
-      const content = prompt("Naya text likho:");
+      const content = prompt("Edit text:");
       if (!content || !content.trim()) return;
       try {
         renderState(await api("/api/social/edit", { method: "POST", body: JSON.stringify({ kind, id, content: content.trim() }) }));
-        toast("Updated!");
+        toast("Updated.");
       } catch (err) { toast(err.message, true); }
     }
 
     async function deleteItem(kind, id) {
-      if (!confirm("Delete karna hai?")) return;
+      if (!confirm("Delete this item?")) return;
       try {
         renderState(await api("/api/social/delete", { method: "POST", body: JSON.stringify({ kind, id }) }));
-        toast("Deleted!");
+        toast("Deleted.");
       } catch (err) { toast(err.message, true); }
     }
 
@@ -1121,30 +1067,20 @@ HTML_PAGE = """<!doctype html>
     }
 
     async function logout() { await api("/api/logout", { method: "POST" }); loadState(); }
-    async function claimOwner8() { try { playClickSfx("coin"); renderState(await api("/api/owner/claim-8", { method: "POST" })); toast("Owner +500 ADCON!"); } catch (e) { toast(e.message, true); } }
-    async function claimDaily() { try { playClickSfx("coin"); renderState(await api("/api/daily", { method: "POST" })); toast("Daily +250 ADCON!"); } catch (e) { toast(e.message, true); } }
+    async function claimOwner8() { try { playClickSfx("coin"); renderState(await api("/api/owner/claim-8", { method: "POST" })); toast("Owner +500 ADCON."); } catch (e) { toast(e.message, true); } }
+    async function claimDaily() { try { playClickSfx("coin"); renderState(await api("/api/daily", { method: "POST" })); toast("Daily +250 ADCON."); } catch (e) { toast(e.message, true); } }
     async function setRoom(room) { try { renderState(await api("/api/room", { method: "POST", body: JSON.stringify({ room }) })); } catch (e) { toast(e.message, true); } }
-    async function buyTitle(tag_key) { try { playClickSfx("coin"); renderState(await api("/api/titles/buy", { method: "POST", body: JSON.stringify({ tag_key }) })); toast("Title bought!"); } catch (e) { toast(e.message, true); } }
+    async function buyTitle(tag_key) { try { playClickSfx("coin"); renderState(await api("/api/titles/buy", { method: "POST", body: JSON.stringify({ tag_key }) })); toast("Title purchased."); } catch (e) { toast(e.message, true); } }
     async function createAuction() {
       try {
         const title_name = document.getElementById("auctionTitle").value.trim();
         const start_bid = Math.max(2000, Number(document.getElementById("auctionStart").value || 2000));
         renderState(await api("/api/auctions/create", { method: "POST", body: JSON.stringify({ title_name, start_bid }) }));
         document.getElementById("auctionTitle").value = "";
-        toast("Auction created!");
+        toast("Auction created.");
       } catch (e) { toast(e.message, true); }
     }
-    async function bidAuction(auction_id, bid) { try { renderState(await api("/api/auctions/bid", { method: "POST", body: JSON.stringify({ auction_id, bid }) })); toast("Bid placed!"); } catch (e) { toast(e.message, true); } }
-    async function uploadPhoto() {
-      try {
-        const caption = document.getElementById("photoCaption").value.trim() || "Flex";
-        const size_kb = Number(document.getElementById("photoKb").value || 200);
-        renderState(await api("/api/photos", { method: "POST", body: JSON.stringify({ caption, size_kb }) }));
-        document.getElementById("photoCaption").value = "";
-        toast("Uploaded!");
-      } catch (e) { toast(e.message, true); }
-    }
-    async function boostPhoto(photo_id) { try { renderState(await api("/api/photos/boost", { method: "POST", body: JSON.stringify({ photo_id }) })); toast("Photo boosted!"); } catch (e) { toast(e.message, true); } }
+    async function bidAuction(auction_id, bid) { try { renderState(await api("/api/auctions/bid", { method: "POST", body: JSON.stringify({ auction_id, bid }) })); toast("Bid placed."); } catch (e) { toast(e.message, true); } }
 
     loadState();
   </script>
@@ -1169,19 +1105,19 @@ def api_create_id():
     user_id = (data.get("user_id") or "").strip()
     handle = (data.get("handle") or "").strip().lstrip("@")
     display_name = (data.get("display_name") or "").strip() or handle
-    logo_url = sanitize_logo(data.get("logo_url") or "/static/logo.png")
+    logo_url = sanitize_image(data.get("logo_url") or "/static/logo.png", True)
     owner_secret = data.get("owner_secret") or ""
 
     if not user_id or not handle:
-        return jsonify({"ok": False, "error": "User ID aur Handle zaroori hai."}), 400
+        return jsonify({"ok": False, "error": "User ID and handle are required."}), 400
     if handle.lower() in RESERVED_WORDS and not is_owner_handle_str(handle):
-        return jsonify({"ok": False, "error": "Reserved handle allowed nahi hai."}), 400
+        return jsonify({"ok": False, "error": "Reserved handle is not allowed."}), 400
 
     owner_h = is_owner_handle_str(handle)
     verified_owner = False
     if owner_h:
         if not hmac.compare_digest(owner_secret, OWNER_SECRET):
-            return jsonify({"ok": False, "error": "Owner handle ke liye valid OWNER_SECRET zaroori hai."}), 403
+            return jsonify({"ok": False, "error": "Invalid OWNER_SECRET for owner handle."}), 403
         verified_owner = True
 
     conn = get_db()
@@ -1190,9 +1126,6 @@ def api_create_id():
 
     if existing_h:
         if verified_owner:
-            conn.execute(
-                "UPDATE users SET user_id = ?, display_name = ?, logo_url = ? WHERE id_rowid IS NULL AND handle = handle",
-            ) if False else None
             conn.execute("UPDATE users SET display_name = ?, logo_url = ? WHERE user_id = ?", (display_name, logo_url, existing_h["user_id"]))
             user_id = existing_h["user_id"]
         else:
@@ -1200,10 +1133,10 @@ def api_create_id():
                 conn.execute("UPDATE users SET logo_url = ? WHERE user_id = ?", (logo_url, user_id))
             else:
                 conn.close()
-                return jsonify({"ok": False, "error": "Ye handle pehle se registered hai. Apni same ID + Name + Handle se rejoin karo."}), 409
+                return jsonify({"ok": False, "error": "Handle already taken. Rejoin with your exact User ID, Name, and Handle."}), 409
     elif existing_id:
         conn.close()
-        return jsonify({"ok": False, "error": "Ye User ID kisi aur handle se registered hai."}), 409
+        return jsonify({"ok": False, "error": "User ID already registered to another handle."}), 409
     else:
         conn.execute(
             """
@@ -1225,7 +1158,7 @@ def api_profile_logo():
     if not sess:
         return jsonify({"ok": False, "error": "Create ID first."}), 401
     user_id, _ = sess
-    logo_url = sanitize_logo((request.get_json(silent=True) or {}).get("logo_url") or "")
+    logo_url = sanitize_image((request.get_json(silent=True) or {}).get("logo_url") or "", True)
     conn = get_db()
     conn.execute("UPDATE users SET logo_url = ? WHERE user_id = ?", (logo_url, user_id))
     conn.commit()
@@ -1290,7 +1223,7 @@ def api_ad():
     row = conn.execute("SELECT * FROM users WHERE user_id = ?", (user_id,)).fetchone()
     if now - row["last_ad_ts"] < 3:
         conn.close()
-        return jsonify({"ok": False, "error": "Wait a moment before next ad."}), 429
+        return jsonify({"ok": False, "error": "Please wait before watching another ad."}), 429
     new_bal = row["balance"] + seconds
     new_score = row["score"] + seconds
     conn.execute("UPDATE users SET balance = ?, score = ?, last_ad_ts = ? WHERE user_id = ?", (new_bal, new_score, now, user_id))
@@ -1330,10 +1263,10 @@ def api_buy_title():
     price = max(2000, int(title["price"]))
     if title["copies_sold"] >= title["max_copies"]:
         conn.close()
-        return jsonify({"ok": False, "error": "Sold out."}), 400
+        return jsonify({"ok": False, "error": "Title sold out."}), 400
     if user["balance"] < price:
         conn.close()
-        return jsonify({"ok": False, "error": "Balance kam hai (min 2000+ ADCON)."}), 400
+        return jsonify({"ok": False, "error": "Insufficient balance."}), 400
     new_bal = user["balance"] - price
     new_burned = user["burned"] + (price // 10)
     new_score = user["score"] + (price // 10)
@@ -1358,7 +1291,7 @@ def api_auction_create():
     title_name = (data.get("title_name") or "").strip()[:60]
     start_bid = max(2000, int(data.get("start_bid") or 2000))
     if not title_name:
-        return jsonify({"ok": False, "error": "Auction title required."}), 400
+        return jsonify({"ok": False, "error": "Auction title is required."}), 400
     conn = get_db()
     conn.execute(
         "INSERT INTO auctions (title_name, seller_user_id, highest_bid, highest_bidder_id, status, created_ts) VALUES (?, ?, ?, '', 'open', ?)",
@@ -1383,13 +1316,13 @@ def api_auction_bid():
     user = conn.execute("SELECT * FROM users WHERE user_id = ?", (user_id,)).fetchone()
     if not au or au["status"] != "open":
         conn.close()
-        return jsonify({"ok": False, "error": "Auction closed."}), 404
+        return jsonify({"ok": False, "error": "Auction is closed."}), 404
     if bid <= au["highest_bid"]:
         conn.close()
-        return jsonify({"ok": False, "error": "Bid higher hona chahiye."}), 400
+        return jsonify({"ok": False, "error": "Bid must be higher than current bid."}), 400
     if user["balance"] < bid:
         conn.close()
-        return jsonify({"ok": False, "error": "Balance kam hai."}), 400
+        return jsonify({"ok": False, "error": "Insufficient balance."}), 400
 
     if au["highest_bidder_id"] and au["highest_bidder_id"] != "system":
         prev = conn.execute("SELECT * FROM users WHERE user_id = ?", (au["highest_bidder_id"],)).fetchone()
@@ -1415,12 +1348,14 @@ def api_create_post():
     if not sess:
         return jsonify({"ok": False, "error": "Create ID first."}), 401
     user_id, _ = sess
-    content = ((request.get_json(silent=True) or {}).get("content") or "").strip()[:500]
-    if not content:
-        return jsonify({"ok": False, "error": "Post empty nahi ho sakta."}), 400
+    data = request.get_json(silent=True) or {}
+    content = (data.get("content") or "").strip()[:500]
+    image_url = sanitize_image(data.get("image_url") or "", False)
+    if not content and not image_url:
+        return jsonify({"ok": False, "error": "Post cannot be empty."}), 400
     now = int(time.time())
     conn = get_db()
-    conn.execute("INSERT INTO posts (author_user_id, content, created_ts, updated_ts) VALUES (?, ?, ?, ?)", (user_id, content, now, now))
+    conn.execute("INSERT INTO posts (author_user_id, content, image_url, created_ts, updated_ts) VALUES (?, ?, ?, ?, ?)", (user_id, content or "Flex", image_url, now, now))
     conn.commit()
     conn.close()
     return jsonify(build_state_payload(sess))
@@ -1438,7 +1373,7 @@ def api_create_comment():
     parent_id = int(parent_id) if parent_id else None
     content = (data.get("content") or "").strip()[:400]
     if not content:
-        return jsonify({"ok": False, "error": "Comment empty nahi ho sakta."}), 400
+        return jsonify({"ok": False, "error": "Comment cannot be empty."}), 400
     now = int(time.time())
     conn = get_db()
     conn.execute(
@@ -1461,13 +1396,13 @@ def api_social_edit():
     item_id = int(data.get("id") or 0)
     content = (data.get("content") or "").strip()[:500]
     if not content:
-        return jsonify({"ok": False, "error": "Text required."}), 400
+        return jsonify({"ok": False, "error": "Text is required."}), 400
     table = "posts" if kind == "post" else "comments"
     conn = get_db()
     row = conn.execute(f"SELECT * FROM {table} WHERE id = ?", (item_id,)).fetchone()
     if not row or row["author_user_id"] != user_id:
         conn.close()
-        return jsonify({"ok": False, "error": "Sirf apna post/comment edit kar sakte ho."}), 403
+        return jsonify({"ok": False, "error": "You can only edit your own item."}), 403
     conn.execute(f"UPDATE {table} SET content = ?, updated_ts = ? WHERE id = ?", (content, int(time.time()), item_id))
     conn.commit()
     conn.close()
@@ -1488,14 +1423,14 @@ def api_social_delete():
         row = conn.execute("SELECT * FROM posts WHERE id = ?", (item_id,)).fetchone()
         if not row or row["author_user_id"] != user_id:
             conn.close()
-            return jsonify({"ok": False, "error": "Sirf apna post delete kar sakte ho."}), 403
+            return jsonify({"ok": False, "error": "You can only delete your own post."}), 403
         conn.execute("DELETE FROM comments WHERE post_id = ?", (item_id,))
         conn.execute("DELETE FROM posts WHERE id = ?", (item_id,))
     else:
         row = conn.execute("SELECT * FROM comments WHERE id = ?", (item_id,)).fetchone()
         if not row or row["author_user_id"] != user_id:
             conn.close()
-            return jsonify({"ok": False, "error": "Sirf apna comment/reply delete kar sakte ho."}), 403
+            return jsonify({"ok": False, "error": "You can only delete your own comment."}), 403
         conn.execute("DELETE FROM comments WHERE parent_comment_id = ?", (item_id,))
         conn.execute("DELETE FROM comments WHERE id = ?", (item_id,))
     conn.commit()
@@ -1534,52 +1469,10 @@ def api_social_react():
     return jsonify(build_state_payload(sess))
 
 
-@app.route("/api/photos", methods=["POST"])
-def api_photos():
-    sess = get_session()
-    if not sess:
-        return jsonify({"ok": False, "error": "Create ID first."}), 401
-    user_id, _ = sess
-    data = request.get_json(silent=True) or {}
-    caption = (data.get("caption") or "Flex").strip()[:120]
-    size_kb = max(10, min(400, int(data.get("size_kb") or 200)))
-    conn = get_db()
-    conn.execute("INSERT INTO photos (user_id, caption, size_kb, boosted_until, created_ts) VALUES (?, ?, ?, 0, ?)", (user_id, caption, size_kb, int(time.time())))
-    conn.commit()
-    conn.close()
-    return jsonify(build_state_payload(sess))
-
-
-@app.route("/api/photos/boost", methods=["POST"])
-def api_photo_boost():
-    sess = get_session()
-    if not sess:
-        return jsonify({"ok": False, "error": "Create ID first."}), 401
-    user_id, _ = sess
-    photo_id = int((request.get_json(silent=True) or {}).get("photo_id") or 0)
-    conn = get_db()
-    user = conn.execute("SELECT * FROM users WHERE user_id = ?", (user_id,)).fetchone()
-    photo = conn.execute("SELECT * FROM photos WHERE id = ?", (photo_id,)).fetchone()
-    if not photo:
-        conn.close()
-        return jsonify({"ok": False, "error": "Photo not found."}), 404
-    if user["balance"] < 50:
-        conn.close()
-        return jsonify({"ok": False, "error": "50 ADCON required."}), 400
-    new_bal = user["balance"] - 50
-    until = int(time.time()) + 3600
-    conn.execute("UPDATE users SET balance = ? WHERE user_id = ?", (new_bal, user_id))
-    conn.execute("UPDATE photos SET boosted_until = ? WHERE id = ?", (until, photo_id))
-    add_ledger(conn, user_id, "photo_boost", -50, new_bal, user["escrow"], user["burned"], f"Boosted photo #{photo_id}")
-    conn.commit()
-    conn.close()
-    return jsonify(build_state_payload(sess))
-
-
 @app.errorhandler(404)
 def handle_404(e):
     if request.path.startswith("/api/"):
-        return jsonify({"ok": False, "error": "Endpoint not found"}), 404
+        return jsonify({"ok": False, "error": "Endpoint not found."}), 404
     return render_template_string(HTML_PAGE, season=SEASON_NAME, owner_handle=OWNER_HANDLE), 404
 
 
