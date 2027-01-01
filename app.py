@@ -1,31 +1,20 @@
-import hashlib
-import hmac
 import os
 import sqlite3
-import time
-
 from flask import Flask, jsonify, make_response, render_template_string, request
 
-app = Flask(__name__, static_folder="static", static_url_path="/static")
-DB_PATH = os.path.join(os.path.dirname(__file__), "addflex.db")
+app = Flask(__name__)
 
-SEASON_NAME = "Season 1"
-OWNER_HANDLE = "qazwsx6x6"
-OWNER_SECRET = os.environ.get("OWNER_SECRET", "change-this-owner-secret")
-COOKIE_NAME = "addflex_session"
-RESERVED_WORDS = {"admin", "mod", "moderator", "staff", "official", "support", "king"}
+DB_PATH = os.environ.get("ADDFLEX_DB", "addflex.db")
+COOKIE_NAME = "addflex_uid"
 
-CATALOG_TAGS = [
-    ("proman", "ProMan", 2000, 10),
-    ("ultrafast", "UltraFast", 2200, 10),
-    ("superman", "SuperMan", 2500, 10),
-    ("ironman", "IronMan", 2800, 10),
-    ("spiderman", "SpiderMan", 3000, 10),
-    ("legend", "Legend", 3500, 10),
-    ("addgod", "AddGod", 4200, 10),
-    ("ultrapro", "UltraPro", 5000, 10),
-    ("millionear", "Millionear", 6500, 10),
-    ("richpro", "RichPro", 8500, 1),
+ADSTERRA_KEY = "ef4e571dc070cd45e21024024e9113df"
+ADSTERRA_SRC = "https://bauval.org/22/ef4e571dc070cd45e21024024e9113df"
+
+ROOMS = ["General", "Flex Zone", "Gaming", "Squad", "Clips"]
+SHOP_ITEMS = [
+    {"id": "neon_tag", "name": "Neon Tag", "cost": 50, "desc": "Profile ke saath neon flex badge"},
+    {"id": "vip_frame", "name": "VIP Frame", "cost": 120, "desc": "Posts mein glow border"},
+    {"id": "boost_x2", "name": "Flex Boost", "cost": 200, "desc": "Extra flex status unlock"},
 ]
 
 
@@ -35,1337 +24,915 @@ def get_db():
     return conn
 
 
-def sign_token(user_id: str, is_owner: bool) -> str:
-    payload = f"{user_id}|{1 if is_owner else 0}"
-    sig = hmac.new(OWNER_SECRET.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256).hexdigest()
-    return f"{payload}|{sig}"
-
-
-def verify_token(token: str):
-    if not token or token.count("|") != 2:
-        return None
-    user_id, owner_flag, sig = token.split("|")
-    payload = f"{user_id}|{owner_flag}"
-    expected = hmac.new(OWNER_SECRET.encode("utf-8"), payload.encode("utf-8"), hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(sig, expected):
-        return None
-    return user_id, owner_flag == "1"
-
-
-def ensure_column(conn, table: str, col: str, definition: str):
-    cols = [r[1] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()]
-    if col not in cols:
-        conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {definition}")
-
-
 def init_db():
-    conn = get_db()
-    cur = conn.cursor()
-    cur.execute(
-        """
-        CREATE TABLE IF NOT EXISTS users (
-            user_id TEXT PRIMARY KEY,
-            display_name TEXT NOT NULL,
-            handle TEXT NOT NULL UNIQUE,
-            logo_url TEXT DEFAULT '/static/logo.png',
-            active_tag TEXT DEFAULT 'Rookie',
-            balance INTEGER NOT NULL DEFAULT 100,
-            escrow INTEGER NOT NULL DEFAULT 0,
-            burned INTEGER NOT NULL DEFAULT 0,
-            score INTEGER NOT NULL DEFAULT 0,
-            room TEXT DEFAULT '',
-            last_daily_day TEXT DEFAULT '',
-            last_ad_ts INTEGER NOT NULL DEFAULT 0,
-            created_ts INTEGER NOT NULL
-        )
-        """
-    )
-    ensure_column(conn, "users", "logo_url", "TEXT DEFAULT '/static/logo.png'")
-    ensure_column(conn, "users", "active_tag", "TEXT DEFAULT 'Rookie'")
-
-    cur.execute(
-        """
-        CREATE TABLE IF NOT EXISTS ledger (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            user_id TEXT NOT NULL,
-            kind TEXT NOT NULL,
-            delta INTEGER NOT NULL,
-            balance_after INTEGER NOT NULL,
-            escrow_after INTEGER NOT NULL DEFAULT 0,
-            burned_after INTEGER NOT NULL DEFAULT 0,
-            note TEXT NOT NULL,
-            created_ts INTEGER NOT NULL
-        )
-        """
-    )
-    cur.execute(
-        """
-        CREATE TABLE IF NOT EXISTS titles (
-            tag_key TEXT PRIMARY KEY,
-            tag_name TEXT NOT NULL,
-            price INTEGER NOT NULL,
-            max_copies INTEGER NOT NULL DEFAULT 10,
-            copies_sold INTEGER NOT NULL DEFAULT 0,
-            owner_user_id TEXT DEFAULT ''
-        )
-        """
-    )
-    cur.execute(
-        """
-        CREATE TABLE IF NOT EXISTS posts (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            author_user_id TEXT NOT NULL,
-            content TEXT NOT NULL,
-            image_url TEXT DEFAULT '',
-            created_ts INTEGER NOT NULL,
-            updated_ts INTEGER NOT NULL
-        )
-        """
-    )
-    ensure_column(conn, "posts", "image_url", "TEXT DEFAULT ''")
-
-    cur.execute(
-        """
-        CREATE TABLE IF NOT EXISTS comments (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            post_id INTEGER NOT NULL,
-            parent_comment_id INTEGER,
-            author_user_id TEXT NOT NULL,
-            content TEXT NOT NULL,
-            image_url TEXT DEFAULT '',
-            created_ts INTEGER NOT NULL,
-            updated_ts INTEGER NOT NULL
-        )
-        """
-    )
-    ensure_column(conn, "comments", "image_url", "TEXT DEFAULT ''")
-
-    cur.execute(
-        """
-        CREATE TABLE IF NOT EXISTS reactions (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            target_type TEXT NOT NULL,
-            target_id INTEGER NOT NULL,
-            user_id TEXT NOT NULL,
-            kind TEXT NOT NULL,
-            UNIQUE(target_type, target_id, user_id)
-        )
-        """
-    )
-
-    for key, name, price, max_copies in CATALOG_TAGS:
-        cur.execute(
+    with get_db() as conn:
+        conn.execute(
             """
-            INSERT OR IGNORE INTO titles (tag_key, tag_name, price, max_copies, copies_sold, owner_user_id)
-            VALUES (?, ?, ?, ?, 0, '')
-            """,
-            (key, name, price, max_copies),
+            CREATE TABLE IF NOT EXISTS users (
+                user_id TEXT PRIMARY KEY,
+                coins INTEGER NOT NULL DEFAULT 50,
+                ads_watched INTEGER NOT NULL DEFAULT 0,
+                flex_score INTEGER NOT NULL DEFAULT 0,
+                equipped_badge TEXT NOT NULL DEFAULT 'Rookie',
+                bio TEXT NOT NULL DEFAULT ''
+            )
+            """
         )
-        cur.execute("UPDATE titles SET price = ? WHERE tag_key = ? AND price < ?", (price, key, price))
-
-    conn.commit()
-    conn.close()
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS posts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                author_id TEXT NOT NULL,
+                room TEXT NOT NULL DEFAULT 'General',
+                content TEXT NOT NULL,
+                likes INTEGER NOT NULL DEFAULT 0,
+                flexes INTEGER NOT NULL DEFAULT 0,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS post_reactions (
+                post_id INTEGER NOT NULL,
+                user_id TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                PRIMARY KEY (post_id, user_id, kind)
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS dms (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                sender_id TEXT NOT NULL,
+                recipient_id TEXT NOT NULL,
+                content TEXT NOT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS notifications (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id TEXT NOT NULL,
+                message TEXT NOT NULL,
+                is_read INTEGER NOT NULL DEFAULT 0,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS polls (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                question TEXT NOT NULL,
+                opt_a TEXT NOT NULL,
+                opt_b TEXT NOT NULL,
+                votes_a INTEGER NOT NULL DEFAULT 0,
+                votes_b INTEGER NOT NULL DEFAULT 0
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS poll_votes (
+                poll_id INTEGER NOT NULL,
+                user_id TEXT NOT NULL,
+                choice TEXT NOT NULL,
+                PRIMARY KEY (poll_id, user_id)
+            )
+            """
+        )
+        if conn.execute("SELECT COUNT(*) AS c FROM posts").fetchone()["c"] == 0:
+            conn.execute(
+                "INSERT INTO posts (author_id, room, content, flexes) VALUES (?, ?, ?, ?)",
+                ("ARENA_BOT", "General", "AddFlex Arena Part A live hai — permanent 300x250 banner aur Watch Ad ready.", 5),
+            )
+        if conn.execute("SELECT COUNT(*) AS c FROM polls").fetchone()["c"] == 0:
+            conn.execute(
+                "INSERT INTO polls (question, opt_a, opt_b) VALUES (?, ?, ?)",
+                ("Next Arena event kaunsa ho?", "1v1 Flex Battle", "Squad Clip Night"),
+            )
 
 
 init_db()
 
 
-def add_ledger(conn, user_id: str, kind: str, delta: int, bal: int, escrow: int, burned: int, note: str):
-    conn.execute(
-        """
-        INSERT INTO ledger (user_id, kind, delta, balance_after, escrow_after, burned_after, note, created_ts)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        """,
-        (user_id, kind, delta, bal, escrow, burned, note, int(time.time())),
+def clean_id(raw):
+    uid = "".join(ch for ch in str(raw or "").strip().upper() if ch.isalnum() or ch in "_-")
+    return uid if 3 <= len(uid) <= 24 else None
+
+
+def get_current_user():
+    uid = (request.cookies.get(COOKIE_NAME) or "").strip()
+    if not uid:
+        return None
+    with get_db() as conn:
+        row = conn.execute(
+            "SELECT user_id, coins, ads_watched, flex_score, equipped_badge, bio FROM users WHERE user_id = ?",
+            (uid,),
+        ).fetchone()
+        return dict(row) if row else None
+
+
+def push_notif(conn, user_id, message):
+    conn.execute("INSERT INTO notifications (user_id, message) VALUES (?, ?)", (user_id, message))
+
+
+@app.route("/")
+def index():
+    user = get_current_user()
+    with get_db() as conn:
+        posts = [dict(r) for r in conn.execute("SELECT * FROM posts ORDER BY id DESC LIMIT 60").fetchall()]
+        leaders = [dict(r) for r in conn.execute("SELECT * FROM users ORDER BY flex_score DESC, coins DESC LIMIT 12").fetchall()]
+        polls = [dict(r) for r in conn.execute("SELECT * FROM polls ORDER BY id DESC LIMIT 5").fetchall()]
+        notifs = []
+        if user:
+            notifs = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT * FROM notifications WHERE user_id = ? ORDER BY id DESC LIMIT 20",
+                    (user["user_id"],),
+                ).fetchall()
+            ]
+    return render_template_string(
+        INDEX_HTML,
+        current_user=user,
+        posts=posts,
+        leaders=leaders,
+        polls=polls,
+        notifs=notifs,
+        rooms=ROOMS,
+        shop_items=SHOP_ITEMS,
+        adsterra_key=ADSTERRA_KEY,
+        adsterra_src=ADSTERRA_SRC,
     )
 
 
-def is_owner_handle_str(h: str) -> bool:
-    return (h or "").strip().lower() == OWNER_HANDLE.lower()
+@app.route("/api/session")
+def api_session():
+    u = get_current_user()
+    return jsonify({"logged_in": bool(u), "user": u})
 
 
-def sanitize_image(url: str, allow_default: bool = True) -> str:
-    val = (url or "").strip()
-    if not val:
-        return "/static/logo.png" if allow_default else ""
-    if val.startswith("/static/") or val.startswith("https://") or val.startswith("http://"):
-        return val[:300]
-    if val.startswith("data:image/") and len(val) <= 450_000:
-        return val
-    return "/static/logo.png" if allow_default else ""
-
-
-def serialize_user(row, is_verified_owner: bool):
-    if not row:
-        return None
-    owner_h = is_owner_handle_str(row["handle"])
-    return {
-        "user_id": row["user_id"],
-        "display_name": "" if owner_h else row["display_name"],
-        "handle": row["handle"],
-        "logo_url": sanitize_image(row["logo_url"] if "logo_url" in row.keys() else "/static/logo.png", True),
-        "active_tag": row["active_tag"] if "active_tag" in row.keys() else "Rookie",
-        "balance": row["balance"],
-        "escrow": row["escrow"],
-        "burned": row["burned"],
-        "score": row["score"],
-        "is_owner_handle": owner_h,
-        "is_verified_owner": owner_h and is_verified_owner,
-    }
-
-
-def get_session():
-    return verify_token(request.cookies.get(COOKIE_NAME, ""))
-
-
-def json_with_cookie(payload, user_id=None, is_owner=False, clear=False):
-    resp = make_response(jsonify(payload))
-    if clear:
-        resp.delete_cookie(COOKIE_NAME, path="/")
-    elif user_id:
-        resp.set_cookie(
-            COOKIE_NAME,
-            sign_token(user_id, is_owner),
-            httponly=True,
-            samesite="Lax",
-            path="/",
-            max_age=60 * 60 * 24 * 30,
-        )
+@app.route("/api/login", methods=["POST"])
+def api_login():
+    data = request.get_json(silent=True) or {}
+    user_id = clean_id(data.get("user_id"))
+    if not user_id:
+        return jsonify({"ok": False, "error": "ID 3-24 chars (A-Z, 0-9, _, -) ki honi chahiye."}), 400
+    with get_db() as conn:
+        conn.execute("INSERT OR IGNORE INTO users (user_id) VALUES (?)", (user_id,))
+        push_notif(conn, user_id, f"Welcome @{user_id}! Arena session active.")
+        user = dict(conn.execute("SELECT * FROM users WHERE user_id = ?", (user_id,)).fetchone())
+    resp = make_response(jsonify({"ok": True, "user": user}))
+    is_https = request.is_secure or request.headers.get("X-Forwarded-Proto", "").lower() == "https"
+    resp.set_cookie(COOKIE_NAME, user_id, httponly=True, samesite="Lax", secure=is_https, max_age=60 * 60 * 24 * 30)
     return resp
 
 
-def reaction_counts(conn, target_type: str, target_id: int, current_user_id: str):
-    rows = conn.execute(
-        "SELECT user_id, kind FROM reactions WHERE target_type = ? AND target_id = ?",
-        (target_type, target_id),
-    ).fetchall()
-    likes = sum(1 for r in rows if r["kind"] == "like")
-    dislikes = sum(1 for r in rows if r["kind"] == "dislike")
-    mine = next((r["kind"] for r in rows if r["user_id"] == current_user_id), "")
-    return likes, dislikes, mine
+@app.route("/api/profile", methods=["POST"])
+def api_profile():
+    user = get_current_user()
+    if not user:
+        return jsonify({"ok": False, "error": "Login required."}), 401
+    bio = str((request.get_json(silent=True) or {}).get("bio", "")).strip()[:140]
+    with get_db() as conn:
+        conn.execute("UPDATE users SET bio = ? WHERE user_id = ?", (bio, user["user_id"]))
+        updated = dict(conn.execute("SELECT * FROM users WHERE user_id = ?", (user["user_id"],)).fetchone())
+    return jsonify({"ok": True, "user": updated})
 
 
-def build_comment_tree(raw_comments, user_map, conn, current_uid, is_verified_owner):
-    nodes = {}
-    roots = []
-    for c in raw_comments:
-        cu = user_map.get(c["author_user_id"])
-        c_likes, c_dislikes, c_mine = reaction_counts(conn, "comment", c["id"], current_uid)
-        can_edit = bool(current_uid and (current_uid == c["author_user_id"] or is_verified_owner))
-        nodes[c["id"]] = {
-            "id": c["id"],
-            "post_id": c["post_id"],
-            "parent_comment_id": c["parent_comment_id"],
-            "author_user_id": c["author_user_id"],
-            "author_name": "OWNER" if (cu and is_owner_handle_str(cu["handle"])) else (cu["display_name"] if cu else "Member"),
-            "author_logo": sanitize_image(cu["logo_url"] if cu else "/static/logo.png", True),
-            "is_owner": bool(cu and is_owner_handle_str(cu["handle"])),
-            "content": c["content"],
-            "image_url": sanitize_image(c["image_url"] if "image_url" in c.keys() else "", False),
-            "edited": c["updated_ts"] > c["created_ts"],
-            "can_edit": can_edit,
-            "likes": c_likes,
-            "dislikes": c_dislikes,
-            "my_reaction": c_mine,
-            "replies": [],
-        }
-    for c in raw_comments:
-        node = nodes[c["id"]]
-        pid = c["parent_comment_id"]
-        if pid and pid in nodes:
-            nodes[pid]["replies"].append(node)
-        else:
-            roots.append(node)
-    return roots
+@app.route("/api/posts", methods=["POST"])
+def api_create_post():
+    user = get_current_user()
+    if not user:
+        return jsonify({"ok": False, "error": "Login required."}), 401
+    data = request.get_json(silent=True) or {}
+    room = data.get("room") if data.get("room") in ROOMS else "General"
+    content = str(data.get("content", "")).strip()
+    if not content or len(content) > 320:
+        return jsonify({"ok": False, "error": "Post 1-320 chars ki honi chahiye."}), 400
+    with get_db() as conn:
+        conn.execute("INSERT INTO posts (author_id, room, content) VALUES (?, ?, ?)", (user["user_id"], room, content))
+        conn.execute("UPDATE users SET flex_score = flex_score + 5 WHERE user_id = ?", (user["user_id"],))
+    return jsonify({"ok": True})
 
 
-def build_state_payload(session_info):
-    conn = get_db()
-    user_row = None
-    is_verified_owner = False
-    current_uid = ""
-    if session_info:
-        user_id, is_verified_owner = session_info
-        row = conn.execute("SELECT * FROM users WHERE user_id = ?", (user_id,)).fetchone()
-        if row:
-            user_row = row
-            current_uid = row["user_id"]
-            if not is_owner_handle_str(row["handle"]):
-                is_verified_owner = False
-
-    user_map = {r["user_id"]: dict(r) for r in conn.execute("SELECT * FROM users").fetchall()}
-
-    titles = []
-    for r in conn.execute("SELECT * FROM titles ORDER BY price ASC").fetchall():
-        owner_u = user_map.get(r["owner_user_id"])
-        titles.append(
-            {
-                "tag_key": r["tag_key"],
-                "tag_name": r["tag_name"],
-                "price": r["price"],
-                "max_copies": r["max_copies"],
-                "copies_sold": r["copies_sold"],
-                "owner_handle": owner_u["handle"] if owner_u else "",
-            }
+@app.route("/api/posts/<int:post_id>/react", methods=["POST"])
+def api_react_post(post_id):
+    user = get_current_user()
+    if not user:
+        return jsonify({"ok": False, "error": "Login required."}), 401
+    kind = (request.get_json(silent=True) or {}).get("kind")
+    if kind not in ("like", "flex"):
+        return jsonify({"ok": False, "error": "Invalid reaction."}), 400
+    with get_db() as conn:
+        post = conn.execute("SELECT id, author_id FROM posts WHERE id = ?", (post_id,)).fetchone()
+        if not post:
+            return jsonify({"ok": False, "error": "Not found."}), 404
+        if conn.execute(
+            "SELECT 1 FROM post_reactions WHERE post_id=? AND user_id=? AND kind=?",
+            (post_id, user["user_id"], kind),
+        ).fetchone():
+            return jsonify({"ok": False, "error": "Already reacted."}), 409
+        conn.execute("INSERT INTO post_reactions VALUES (?, ?, ?)", (post_id, user["user_id"], kind))
+        col = "likes" if kind == "like" else "flexes"
+        conn.execute(f"UPDATE posts SET {col} = {col} + 1 WHERE id = ?", (post_id,))
+        conn.execute(
+            "UPDATE users SET flex_score = flex_score + ? WHERE user_id = ?",
+            (2 if kind == "like" else 10, post["author_id"]),
         )
+        if post["author_id"] != user["user_id"]:
+            push_notif(conn, post["author_id"], f"@{user['user_id']} ne tumhari post par {kind} kiya.")
+        updated = dict(conn.execute("SELECT id, likes, flexes FROM posts WHERE id = ?", (post_id,)).fetchone())
+    return jsonify({"ok": True, "post": updated})
 
-    non_owner_rows = [
-        r for r in conn.execute("SELECT * FROM users ORDER BY score DESC, balance DESC LIMIT 30").fetchall()
-        if not is_owner_handle_str(r["handle"])
-    ]
-    leaderboard = [
-        {
-            "display_name": r["display_name"] or r["user_id"],
-            "logo_url": sanitize_image(r["logo_url"] if "logo_url" in r.keys() else "/static/logo.png", True),
-            "active_tag": r["active_tag"] if "active_tag" in r.keys() else "Rookie",
-            "score": r["score"],
-            "balance": r["balance"],
-        }
-        for r in non_owner_rows[:20]
-    ]
-    king_name = leaderboard[0]["display_name"] if leaderboard else ""
 
-    posts = []
-    for po in conn.execute("SELECT * FROM posts ORDER BY id DESC LIMIT 30").fetchall():
-        au = user_map.get(po["author_user_id"])
-        p_likes, p_dislikes, p_mine = reaction_counts(conn, "post", po["id"], current_uid)
-        raw_comments = conn.execute(
-            "SELECT * FROM comments WHERE post_id = ? ORDER BY id ASC",
-            (po["id"],),
-        ).fetchall()
-        can_edit = bool(current_uid and (current_uid == po["author_user_id"] or is_verified_owner))
-        posts.append(
-            {
-                "id": po["id"],
-                "author_user_id": po["author_user_id"],
-                "author_name": "OWNER" if (au and is_owner_handle_str(au["handle"])) else (au["display_name"] if au else "Member"),
-                "author_logo": sanitize_image(au["logo_url"] if au else "/static/logo.png", True),
-                "author_tag": au["active_tag"] if au else "Rookie",
-                "is_owner": bool(au and is_owner_handle_str(au["handle"])),
-                "content": po["content"],
-                "image_url": sanitize_image(po["image_url"] if "image_url" in po.keys() else "", False),
-                "edited": po["updated_ts"] > po["created_ts"],
-                "can_edit": can_edit,
-                "likes": p_likes,
-                "dislikes": p_dislikes,
-                "my_reaction": p_mine,
-                "comments": build_comment_tree(raw_comments, user_map, conn, current_uid, is_verified_owner),
-            }
+@app.route("/api/polls/<int:poll_id>/vote", methods=["POST"])
+def api_vote_poll(poll_id):
+    user = get_current_user()
+    if not user:
+        return jsonify({"ok": False, "error": "Login required."}), 401
+    choice = (request.get_json(silent=True) or {}).get("choice")
+    if choice not in ("a", "b"):
+        return jsonify({"ok": False, "error": "Invalid choice."}), 400
+    with get_db() as conn:
+        if conn.execute("SELECT 1 FROM poll_votes WHERE poll_id=? AND user_id=?", (poll_id, user["user_id"])).fetchone():
+            return jsonify({"ok": False, "error": "Already voted."}), 409
+        conn.execute("INSERT INTO poll_votes VALUES (?, ?, ?)", (poll_id, user["user_id"], choice))
+        col = "votes_a" if choice == "a" else "votes_b"
+        conn.execute(f"UPDATE polls SET {col} = {col} + 1 WHERE id = ?", (poll_id,))
+        updated = dict(conn.execute("SELECT * FROM polls WHERE id = ?", (poll_id,)).fetchone())
+    return jsonify({"ok": True, "poll": updated})
+
+
+@app.route("/api/shop/buy", methods=["POST"])
+def api_shop_buy():
+    user = get_current_user()
+    if not user:
+        return jsonify({"ok": False, "error": "Login required."}), 401
+    item_id = (request.get_json(silent=True) or {}).get("item_id")
+    item = next((x for x in SHOP_ITEMS if x["id"] == item_id), None)
+    if not item:
+        return jsonify({"ok": False, "error": "Item not found."}), 404
+    if user["coins"] < item["cost"]:
+        return jsonify({"ok": False, "error": "Coins kam hain, Watch Ad se kamao."}), 400
+    with get_db() as conn:
+        conn.execute(
+            "UPDATE users SET coins = coins - ?, equipped_badge = ?, flex_score = flex_score + 25 WHERE user_id = ?",
+            (item["cost"], item["name"], user["user_id"]),
         )
-
-    ledger = (
-        [dict(r) for r in conn.execute("SELECT * FROM ledger WHERE user_id = ? ORDER BY id DESC LIMIT 40", (user_row["user_id"],)).fetchall()]
-        if user_row
-        else []
-    )
-    conn.close()
-
-    return {
-        "ok": True,
-        "season": SEASON_NAME,
-        "king_name": king_name,
-        "user": serialize_user(user_row, is_verified_owner),
-        "titles": titles,
-        "leaderboard": leaderboard,
-        "posts": posts,
-        "ledger": ledger,
-    }
+        push_notif(conn, user["user_id"], f"{item['name']} unlock aur equip ho gaya!")
+        updated = dict(conn.execute("SELECT * FROM users WHERE user_id = ?", (user["user_id"],)).fetchone())
+    return jsonify({"ok": True, "user": updated})
 
 
-HTML_PAGE = """<!doctype html>
+@app.route("/api/dms", methods=["GET", "POST"])
+def api_dms():
+    user = get_current_user()
+    if not user:
+        return jsonify({"ok": False, "error": "Login required."}), 401
+    if request.method == "GET":
+        peer = clean_id(request.args.get("peer"))
+        with get_db() as conn:
+            if peer:
+                rows = conn.execute(
+                    "SELECT * FROM dms WHERE (sender_id=? AND recipient_id=?) OR (sender_id=? AND recipient_id=?) ORDER BY id DESC LIMIT 40",
+                    (user["user_id"], peer, peer, user["user_id"]),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM dms WHERE sender_id=? OR recipient_id=? ORDER BY id DESC LIMIT 40",
+                    (user["user_id"], user["user_id"]),
+                ).fetchall()
+        return jsonify({"ok": True, "messages": [dict(r) for r in rows]})
+    data = request.get_json(silent=True) or {}
+    recipient = clean_id(data.get("recipient_id"))
+    content = str(data.get("content", "")).strip()
+    if not recipient or not content or len(content) > 300:
+        return jsonify({"ok": False, "error": "Valid recipient aur message do."}), 400
+    with get_db() as conn:
+        conn.execute("INSERT INTO dms (sender_id, recipient_id, content) VALUES (?, ?, ?)", (user["user_id"], recipient, content))
+        push_notif(conn, recipient, f"@{user['user_id']} ka naya DM aaya.")
+    return jsonify({"ok": True})
+
+
+@app.route("/api/reward-ad", methods=["POST"])
+def api_reward_ad():
+    user = get_current_user()
+    if not user:
+        return jsonify({"ok": False, "error": "Login required."}), 401
+    reward = 25
+    with get_db() as conn:
+        conn.execute(
+            "UPDATE users SET coins = coins + ?, ads_watched = ads_watched + 1, flex_score = flex_score + 15 WHERE user_id = ?",
+            (reward, user["user_id"]),
+        )
+        push_notif(conn, user["user_id"], f"Watch Ad reward: +{reward} coins mile.")
+        updated = dict(conn.execute("SELECT * FROM users WHERE user_id = ?", (user["user_id"],)).fetchone())
+    return jsonify({"ok": True, "reward": reward, "user": updated})
+
+
+INDEX_HTML = r"""<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>AddFlex Arena</title>
-  <link rel="icon" type="image/png" sizes="32x32" href="/static/logo.png?v=4" />
-  <link rel="shortcut icon" href="/static/logo.png?v=4" />
   <style>
-    :root {
-      --bg: #070b16;
-      --card: rgba(17, 26, 51, 0.9);
-      --card2: rgba(25, 39, 75, 0.92);
-      --text: #f1f5ff;
-      --muted: #98a8cc;
-      --accent: #2563eb;
-      --green: #16a34a;
-      --orange: #ea580c;
-      --red: #dc2626;
-      --border: rgba(255,255,255,0.13);
-    }
-    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
-    body {
-      margin: 0;
-      font-family: Inter, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
-      background: radial-gradient(circle at 15% 0%, #1d4ed8 0%, #0d152b 38%, var(--bg) 78%);
-      background-attachment: fixed;
-      color: var(--text);
-      font-size: 15px;
-      line-height: 1.45;
-      padding-bottom: 88px;
-    }
-    @keyframes floatGlow {
-      0%, 100% { transform: translateY(0); box-shadow: 0 8px 24px rgba(37,99,235,0.32); }
-      50% { transform: translateY(-2px); box-shadow: 0 14px 32px rgba(234,88,12,0.38); }
-    }
-    @keyframes popIn {
-      from { opacity: 0; transform: translateY(10px) scale(0.985); }
-      to { opacity: 1; transform: translateY(0) scale(1); }
-    }
-    @keyframes pulseRing {
-      0% { box-shadow: 0 0 0 0 rgba(59,130,246,0.65); }
-      100% { box-shadow: 0 0 0 14px rgba(59,130,246,0); }
-    }
-    .wrap { max-width: 1220px; margin: 0 auto; padding: 14px; }
-    header {
-      display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between;
-      gap: 12px; background: var(--card); backdrop-filter: blur(12px);
-      border: 1px solid var(--border); border-radius: 18px; padding: 12px 16px;
-      margin-bottom: 14px; animation: popIn 0.35s ease;
-    }
-    .brand { display: flex; align-items: center; gap: 12px; }
-    .logo-pill {
-      background: #0b1224; border: 1px solid rgba(255,255,255,0.2);
-      padding: 6px 12px; border-radius: 12px;
-      display: inline-flex; align-items: center; animation: floatGlow 4s ease-in-out infinite;
-    }
-    .logo-pill img { height: 38px; width: auto; object-fit: contain; display: block; }
-    .avatar {
-      width: 36px; height: 36px; border-radius: 10px; object-fit: cover;
-      border: 1px solid rgba(255,255,255,0.28); background: #0b1224; flex-shrink: 0;
-    }
-    .avatar-sm { width: 26px; height: 26px; border-radius: 8px; object-fit: cover; background: #0b1224; flex-shrink: 0; }
-    .brand h1 { margin: 0; font-size: 21px; }
-    .brand small { color: var(--muted); display: block; font-size: 12px; }
-    .badge-owner-3d {
-      display: inline-block; padding: 4px 12px; border-radius: 999px;
-      font-weight: 900; font-size: 12px; letter-spacing: 0.09em; color: #fff;
-      background: linear-gradient(180deg, #fb923c 0%, #ea580c 58%, #9a3412 100%);
-      box-shadow: 0 4px 0 #7c2d12, 0 8px 18px rgba(234,88,12,0.5);
-      text-transform: uppercase;
-    }
-    .badge-king {
-      display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px;
-      font-weight: 800; background: rgba(234,179,8,0.2); color: #fde047; border: 1px solid rgba(234,179,8,0.5);
-    }
-    .badge-tag {
-      display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px;
-      font-weight: 700; background: rgba(59,130,246,0.22); color: #93c5fd; border: 1px solid rgba(59,130,246,0.45);
-    }
-    .btn {
-      position: relative; overflow: hidden;
-      border: 0; border-radius: 12px; padding: 10px 15px; font-weight: 800;
-      font-size: 14px; cursor: pointer; color: #fff;
-      background: linear-gradient(180deg, #3b82f6 0%, #1d4ed8 100%);
-      box-shadow: 0 4px 0 #1e3a8a, 0 8px 18px rgba(37,99,235,0.35);
-      transition: transform 0.12s cubic-bezier(.2,.8,.2,1), filter 0.15s ease;
-    }
-    .btn::after {
-      content: ""; position: absolute; inset: 0;
-      background: linear-gradient(120deg, transparent 20%, rgba(255,255,255,0.28) 50%, transparent 80%);
-      transform: translateX(-140%); transition: transform 0.45s ease;
-    }
-    .btn:hover::after { transform: translateX(140%); }
-    .btn:hover { filter: brightness(1.08); transform: translateY(-1px); }
-    .btn:active { transform: translateY(3px) scale(0.96); box-shadow: 0 1px 0 #0f172a; }
-    .btn-green { background: linear-gradient(180deg, #22c55e 0%, #15803d 100%); box-shadow: 0 4px 0 #14532d, 0 8px 18px rgba(22,163,74,0.35); }
-    .btn-orange { background: linear-gradient(180deg, #fb923c 0%, #c2410c 100%); box-shadow: 0 4px 0 #7c2d12, 0 8px 18px rgba(234,88,12,0.35); }
-    .btn-red { background: linear-gradient(180deg, #ef4444 0%, #b91c1c 100%); box-shadow: 0 4px 0 #7f1d1d, 0 8px 18px rgba(220,38,38,0.35); }
-    .btn-ghost { background: var(--card2); border: 1px solid var(--border); box-shadow: 0 3px 0 rgba(0,0,0,0.45); }
-    .btn-active { outline: 2px solid #60a5fa; background: rgba(37,99,235,0.35); }
-    .btn-sm { padding: 6px 10px; font-size: 12px; border-radius: 9px; }
-    .btn-8-3d {
-      background: linear-gradient(180deg, #60a5fa 0%, #2563eb 60%, #1e3a8a 100%);
-      box-shadow: 0 4px 0 #172554, 0 8px 22px rgba(37,99,235,0.65);
-      min-width: 56px; font-size: 16px; animation: pulseRing 2.2s infinite;
-    }
-    .card {
-      background: var(--card); backdrop-filter: blur(10px);
-      border: 1px solid var(--border); border-radius: 18px; padding: 16px;
-      margin-bottom: 14px; animation: popIn 0.3s ease;
-    }
-    .card h2 { margin: 0 0 12px; font-size: 18px; }
-    .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
-    .row { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
-    input {
-      background: var(--card2); color: var(--text); border: 1px solid var(--border);
-      border-radius: 11px; padding: 10px 12px; font-size: 14px; outline: none; font-family: inherit;
-    }
-    .stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin-top: 12px; }
-    .stat { background: var(--card2); border-radius: 12px; padding: 11px 12px; border: 1px solid var(--border); }
-    .stat .k { color: var(--muted); font-size: 12px; }
-    .stat .v { font-size: 20px; font-weight: 800; margin-top: 2px; }
-    .table-wrap { overflow-x: auto; }
-    table { width: 100%; border-collapse: collapse; font-size: 14px; }
-    th, td { text-align: left; padding: 8px 6px; border-bottom: 1px solid var(--border); white-space: nowrap; }
-    th { color: var(--muted); font-size: 12px; }
-    .post-box { background: var(--card2); border: 1px solid var(--border); border-radius: 14px; padding: 12px; margin-bottom: 12px; }
-    .post-img { margin-top: 8px; max-height: 320px; max-width: 100%; border-radius: 12px; object-fit: cover; display: block; }
-    .reply-img { margin-top: 6px; max-height: 220px; max-width: 100%; border-radius: 10px; object-fit: cover; display: block; }
-    .comment-node { margin-top: 8px; padding: 8px 10px; border-left: 2px solid #3b82f6; background: rgba(15,23,42,0.58); border-radius: 8px; }
-    .comment-children { margin-left: 14px; }
-    .ad-overlay, .modal-backdrop {
-      position: fixed; inset: 0; background: rgba(2,6,23,0.9);
-      display: none; align-items: center; justify-content: center; padding: 16px; z-index: 60;
-    }
-    .ad-box, .modal {
-      width: 100%; max-width: 460px; background: var(--card); border: 1px solid var(--border);
-      border-radius: 20px; padding: 22px;
-    }
-    .ad-slot {
-      min-height: 150px; border: 1px dashed rgba(255,255,255,0.28); border-radius: 14px;
-      display: flex; align-items: center; justify-content: center; padding: 14px;
-      background: rgba(15,23,42,0.75); margin: 12px 0;
-    }
-    .modal label { display: block; font-size: 13px; color: var(--muted); margin: 10px 0 4px; }
-    .modal input { width: 100%; }
-    #toast {
-      position: fixed; right: 16px; bottom: 78px; max-width: 350px;
-      background: #0f172a; border: 1px solid rgba(255,255,255,0.25);
-      padding: 12px 16px; border-radius: 12px; display: none; z-index: 70;
-    }
-    .mobile-nav {
-      display: none; position: fixed; left: 0; right: 0; bottom: 0;
-      background: rgba(10,16,34,0.96); backdrop-filter: blur(14px);
-      border-top: 1px solid var(--border); padding: 8px 6px; z-index: 45;
-      justify-content: space-around; gap: 4px;
-    }
-    .mobile-nav button {
-      flex: 1; background: transparent; color: var(--muted); border: 0;
-      font-size: 12px; font-weight: 700; padding: 8px 4px; border-radius: 10px;
-    }
-    .mobile-nav button.active { background: var(--card2); color: #fff; }
-    @media (max-width: 820px) {
-      .grid { grid-template-columns: 1fr; }
-      .stats { grid-template-columns: 1fr; }
-      .mobile-nav { display: flex; }
-      .tab-panel.hidden-mobile { display: none; }
-    }
+    :root { --bg:#050914; --panel:#0c152b; --panel2:#122042; --line:rgba(255,255,255,.1); --text:#eef4ff; --muted:#93a4c3; --accent:#38bdf8; --accent2:#a855f7; --ok:#22c55e; --err:#f87171; }
+    * { box-sizing:border-box; }
+    body { margin:0; font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif; background:radial-gradient(circle at top,#112046 0%,var(--bg) 55%); color:var(--text); min-height:100vh; }
+    header { position:sticky; top:0; z-index:30; display:flex; flex-wrap:wrap; gap:10px; align-items:center; justify-content:space-between; padding:12px 18px; background:rgba(12,21,43,.94); backdrop-filter:blur(10px); border-bottom:1px solid var(--line); }
+    .brand { font-weight:900; font-size:18px; }
+    .controls { display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
+    .pill { padding:6px 11px; border-radius:999px; font-size:12px; font-weight:700; background:rgba(255,255,255,.06); border:1px solid var(--line); }
+    button { cursor:pointer; border:0; border-radius:10px; padding:8px 13px; font-weight:700; font-size:13px; background:var(--accent); color:#04101f; }
+    button.secondary { background:rgba(255,255,255,.09); color:var(--text); border:1px solid var(--line); }
+    button.flex-btn { background:linear-gradient(135deg,var(--accent),var(--accent2)); color:#fff; }
+    button:disabled { opacity:.45; cursor:not-allowed; }
+    .layout { max-width:1160px; margin:18px auto; padding:0 14px; display:grid; grid-template-columns:215px 1fr 330px; gap:16px; }
+    @media (max-width:980px) { .layout { grid-template-columns:1fr; } }
+    .card { background:var(--panel); border:1px solid var(--line); border-radius:16px; padding:14px; margin-bottom:14px; }
+    .sticky { position:sticky; top:74px; }
+    .nav-btn { width:100%; text-align:left; margin-bottom:6px; background:transparent; color:var(--muted); border:1px solid transparent; }
+    .nav-btn.active { background:var(--panel2); color:var(--text); border-color:var(--line); }
+    textarea,input,select { width:100%; border-radius:10px; border:1px solid var(--line); background:#070d1d; color:var(--text); padding:10px 12px; font-size:14px; }
+    .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+    .post,.shop-item,.poll-box { padding:12px; border-radius:12px; background:rgba(255,255,255,.03); border:1px solid var(--line); margin-bottom:10px; }
+    .meta { font-size:12px; color:var(--muted); margin-bottom:5px; }
+    .label { font-size:11px; color:var(--muted); text-transform:uppercase; letter-spacing:.8px; text-align:center; margin-bottom:8px; }
+    .ad-slot { width:300px; min-height:250px; margin:0 auto; border-radius:12px; overflow:hidden; background:#070d1d; }
+    .leader-row { display:flex; justify-content:space-between; padding:7px 0; border-bottom:1px solid rgba(255,255,255,.06); font-size:13px; }
+    .msg { font-size:13px; color:var(--ok); min-height:18px; }
+    .err { color:var(--err); }
+    .hidden { display:none !important; }
+    .modal-backdrop,.ad-overlay { position:fixed; inset:0; z-index:70; display:none; align-items:center; justify-content:center; padding:16px; background:rgba(2,6,15,.88); }
+    .modal-backdrop.open,.ad-overlay.open { display:flex; }
+    .modal-box,.ad-box { position:relative; width:100%; max-width:400px; background:var(--panel); border:1px solid var(--line); border-radius:18px; padding:20px; text-align:center; }
+    .modal-box { text-align:left; }
+    .close-x { position:absolute; top:12px; right:12px; width:34px; height:34px; padding:0; border-radius:999px; font-size:20px; background:rgba(255,255,255,.12); color:var(--text); }
+    #toast { position:fixed; bottom:18px; right:18px; z-index:90; background:var(--panel2); border:1px solid var(--accent); padding:10px 14px; border-radius:12px; font-size:13px; display:none; }
   </style>
 </head>
 <body>
-  <div class="wrap">
-    <header>
-      <div class="brand">
-        <div class="logo-pill"><img src="/static/logo.png?v=4" alt="AddFlex Logo" /></div>
-        <div>
-          <h1>AddFlex Arena</h1>
-          <small>ADCON &bull; Real Ad Reward &bull; Min Tag 2000 &bull; {{ season }}</small>
-        </div>
-      </div>
-      <div class="row" id="headerActions"></div>
-    </header>
-
-    <section class="card tab-panel" data-tab="arena" id="profileCard">
-      <div class="row" style="justify-content:space-between;">
-        <div class="row">
-          <img id="userLogoImg" class="avatar" src="/static/logo.png?v=4" alt="ID Logo" />
-          <div id="identityDisplay" style="font-size:18px;font-weight:800;">Not signed in</div>
-          <span id="ownerBadgeSlot"></span>
-          <span id="kingBadgeSlot"></span>
-          <span id="tagBadgeSlot"></span>
-        </div>
-        <div class="row">
-          <button class="btn btn-orange" data-sfx="ad" onclick="startAdFlow()">Watch Ad</button>
-        </div>
-      </div>
-
-      <div class="row" style="margin-top:12px;">
-        <input id="logoUrlInp" placeholder="Logo URL or upload image..." style="flex:1;min-width:190px;" />
-        <input id="logoFileInp" type="file" accept="image/*" style="max-width:210px;" />
-        <button class="btn btn-ghost btn-sm" data-sfx="save" onclick="saveLogo()">Save Logo</button>
-      </div>
-
-      <div class="stats">
-        <div class="stat"><div class="k">Balance</div><div class="v" id="stBalance">0</div></div>
-        <div class="stat"><div class="k">Burned</div><div class="v" id="stBurned">0</div></div>
-        <div class="stat"><div class="k">Score</div><div class="v" id="stScore">0</div></div>
-      </div>
-    </section>
-
-    <div class="grid">
-      <section class="card tab-panel" data-tab="market">
-        <h2>Title Market (Min 2000 ADCON)</h2>
-        <div class="table-wrap">
-          <table>
-            <thead><tr><th>Tag</th><th>Price</th><th>Sold</th><th>Owner</th><th>Action</th></tr></thead>
-            <tbody id="titlesBody"><tr><td colspan="5">Loading...</td></tr></tbody>
-          </table>
-        </div>
-      </section>
-
-      <section class="card tab-panel" data-tab="arena">
-        <h2>Leaderboard (Owner Hidden)</h2>
-        <div class="table-wrap">
-          <table>
-            <thead><tr><th>#</th><th>Player</th><th>Tag</th><th>ADCON</th></tr></thead>
-            <tbody id="leaderBody"><tr><td colspan="4">Loading...</td></tr></tbody>
-          </table>
-        </div>
-      </section>
+  <header>
+    <div class="brand">AddFlex Arena</div>
+    <div class="controls">
+      <span class="pill" id="userBadge">ID: Not Logged In</span>
+      <span class="pill" id="badgePill">Badge: Rookie</span>
+      <span class="pill" id="coinsBadge">Coins: 0</span>
+      <span class="pill" id="flexBadge">Flex: 0</span>
+      <button type="button" onclick="startWatchAd()">Watch Ad (+25)</button>
+      <button type="button" class="secondary" id="musicBtn" onclick="toggleBgMusic()">Music: OFF</button>
+      <button type="button" class="secondary hidden" id="switchIdBtn" onclick="openAuthModal({ switching: true })">Switch ID</button>
     </div>
+  </header>
 
-    <section class="card tab-panel" data-tab="feed">
-      <h2>Social Arena (Posts, Photos, Edit/Delete, Nested Text &amp; Image Replies)</h2>
-      <div class="row" style="margin-bottom:12px;">
-        <input id="postInput" placeholder="Write a post or flex..." style="flex:1;min-width:200px;" />
-        <input id="postFileInp" type="file" accept="image/*" style="max-width:210px;" />
-        <button class="btn btn-green" data-sfx="post" onclick="createPost()">Post</button>
+  <main class="layout">
+    <aside>
+      <div class="card sticky">
+        <div class="label">Rooms</div>
+        <button class="nav-btn active" data-room="ALL" onclick="selectRoom('ALL', this)">All Rooms</button>
+        {% for r in rooms %}<button class="nav-btn" data-room="{{ r }}" onclick="selectRoom('{{ r }}', this)">{{ r }}</button>{% endfor %}
+        <hr style="border:0;border-top:1px solid var(--line);margin:10px 0;" />
+        <button class="nav-btn" onclick="switchView('feed')">Arena Feed</button>
+        <button class="nav-btn" onclick="switchView('dm')">Direct Messages</button>
+        <button class="nav-btn" onclick="switchView('shop')">Coin Shop</button>
+        <button class="nav-btn" onclick="switchView('polls')">Polls</button>
+        <button class="nav-btn" onclick="switchView('profile')">Profile & Alerts</button>
       </div>
-      <div id="postsList">Loading...</div>
-    </section>
+    </aside>
 
-    <section class="card tab-panel" data-tab="ledger">
-      <div class="row" style="justify-content:space-between;margin-bottom:10px;">
-        <h2 style="margin:0;">Ledger</h2>
-        <button class="btn btn-ghost btn-sm" data-sfx="toggle" id="ledgerToggleBtn" onclick="toggleLedger()">Open Ledger</button>
-      </div>
-      <div id="ledgerContainer" style="display:none;">
-        <div class="table-wrap">
-          <table>
-            <thead><tr><th>Kind</th><th>Delta</th><th>Bal</th><th>Note</th></tr></thead>
-            <tbody id="ledgerBody"><tr><td colspan="4">Closed</td></tr></tbody>
-          </table>
+    <section>
+      <div id="feedView">
+        <div class="card">
+          <h3 style="margin-top:0;">Post to Arena</h3>
+          <div class="row" style="margin-bottom:8px;">
+            <select id="postRoom" style="max-width:170px;">{% for r in rooms %}<option value="{{ r }}">{{ r }}</option>{% endfor %}</select>
+            <input id="feedSearch" type="text" placeholder="Search feed..." oninput="filterFeed()" style="max-width:220px;" />
+            <span class="msg" id="postMsg"></span>
+          </div>
+          <textarea id="postInput" rows="3" placeholder="Apna flex, clip ya update likho..."></textarea>
+          <div style="margin-top:10px;display:flex;justify-content:flex-end;"><button type="button" onclick="createPost()">Publish (+5 Flex)</button></div>
+        </div>
+        <div class="card">
+          <h3 style="margin-top:0;">Live Feed</h3>
+          <div id="feedList">
+            {% for p in posts %}
+            <div class="post" data-room="{{ p.room }}" data-text="{{ (p.author_id ~ ' ' ~ p.content)|lower }}">
+              <div class="meta">@{{ p.author_id }} · #{{ p.room }} · {{ p.created_at }}</div>
+              <div class="post-body"></div>
+              <div class="row" style="margin-top:9px;">
+                <button type="button" class="secondary" onclick="reactPost({{ p.id }}, 'like', this)">Like (<span class="cnt">{{ p.likes }}</span>)</button>
+                <button type="button" class="flex-btn" onclick="reactPost({{ p.id }}, 'flex', this)">Flex (<span class="cnt">{{ p.flexes }}</span>)</button>
+              </div>
+            </div>
+            {% endfor %}
+          </div>
         </div>
       </div>
+
+      <div id="dmView" class="card hidden">
+        <h3 style="margin-top:0;">Direct Messages</h3>
+        <div class="row" style="margin-bottom:10px;">
+          <input id="dmPeerInput" type="text" placeholder="Recipient ID (e.g. ARENA_BOT)" style="max-width:240px;" />
+          <button type="button" class="secondary" onclick="loadDms()">Load</button>
+        </div>
+        <div class="row" style="margin-bottom:10px;">
+          <input id="dmTextInput" type="text" placeholder="Message likho..." />
+          <button type="button" onclick="sendDm()">Send</button>
+        </div>
+        <div id="dmMsg" class="msg" style="margin-bottom:8px;"></div>
+        <div id="dmList"></div>
+      </div>
+
+      <div id="shopView" class="card hidden">
+        <h3 style="margin-top:0;">Coin Shop</h3>
+        {% for s in shop_items %}
+        <div class="shop-item row" style="justify-content:space-between;">
+          <div><strong>{{ s.name }}</strong> <span class="meta">({{ s.cost }} coins)</span><div class="meta">{{ s.desc }}</div></div>
+          <button type="button" onclick="buyItem('{{ s.id }}')">Unlock</button>
+        </div>
+        {% endfor %}
+        <div id="shopMsg" class="msg"></div>
+      </div>
+
+      <div id="pollsView" class="card hidden">
+        <h3 style="margin-top:0;">Arena Polls</h3>
+        {% for pl in polls %}
+        <div class="poll-box" data-poll-id="{{ pl.id }}">
+          <strong>{{ pl.question }}</strong>
+          <div class="row" style="margin-top:10px;">
+            <button type="button" class="secondary" onclick="votePoll({{ pl.id }}, 'a', this)">{{ pl.opt_a }} (<span class="va">{{ pl.votes_a }}</span>)</button>
+            <button type="button" class="secondary" onclick="votePoll({{ pl.id }}, 'b', this)">{{ pl.opt_b }} (<span class="vb">{{ pl.votes_b }}</span>)</button>
+          </div>
+        </div>
+        {% endfor %}
+      </div>
+
+      <div id="profileView" class="card hidden">
+        <h3 style="margin-top:0;">Profile & Alerts</h3>
+        <textarea id="bioInput" rows="2" placeholder="Apna bio likho...">{{ current_user.bio if current_user else '' }}</textarea>
+        <div style="margin-top:8px;"><button type="button" onclick="saveBio()">Save Bio</button> <span id="bioMsg" class="msg"></span></div>
+        <h4>Notifications</h4>
+        <div id="notifList">{% for n in notifs %}<div class="post"><div class="meta">{{ n.created_at }}</div><div>{{ n.message }}</div></div>{% endfor %}</div>
+      </div>
     </section>
+
+    <aside>
+      <div class="card sticky">
+        <div class="label">Permanent Banner · 300×250</div>
+        <div id="permanentBannerSlot" class="ad-slot"></div>
+        <h4 style="margin:16px 0 8px;">Top Flex Leaderboard</h4>
+        {% for l in leaders %}
+        <div class="leader-row"><span>#{{ loop.index }} @{{ l.user_id }}</span><span>{{ l.flex_score }} flex · {{ l.coins }}c</span></div>
+        {% endfor %}
+      </div>
+    </aside>
+  </main>
+
+  <div id="authModal" class="modal-backdrop" role="dialog" aria-modal="true">
+    <div class="modal-box">
+      <button id="authCloseBtn" class="close-x hidden" type="button" aria-label="Cancel Switch ID" onclick="closeAuthModal()">×</button>
+      <h3 id="authTitle" style="margin-top:0;">Enter Your Arena ID</h3>
+      <p id="authSubtitle" class="meta">Pehli baar login ke liye ID zaroori hai.</p>
+      <input id="loginIdInput" type="text" maxlength="24" placeholder="e.g. STRAIKY_96" />
+      <div style="margin-top:12px;"><button type="button" style="width:100%;" onclick="submitLogin()">Continue</button></div>
+      <div id="authMsg" class="msg err" style="margin-top:8px;"></div>
+    </div>
   </div>
 
-  <nav class="mobile-nav" aria-label="Mobile Navigation">
-    <button class="active" data-nav="arena" data-sfx="nav" onclick="switchMobileTab('arena')">Arena</button>
-    <button data-nav="market" data-sfx="nav" onclick="switchMobileTab('market')">Market</button>
-    <button data-nav="feed" data-sfx="nav" onclick="switchMobileTab('feed')">Social</button>
-    <button data-nav="ledger" data-sfx="nav" onclick="switchMobileTab('ledger')">Ledger</button>
-  </nav>
-
-  <div class="ad-overlay" id="adOverlay">
+  <div id="adOverlay" class="ad-overlay" role="dialog" aria-modal="true">
     <div class="ad-box">
-      <h2 style="margin-top:0;">Sponsor Ad</h2>
-      <p style="color:var(--muted);">Background music is paused while the ad plays.</p>
-      <div class="ad-slot" id="realAdContainer">
-        <span>Real Ad Slot Ready (hidden timer tracking watch duration)</span>
-      </div>
-      <div class="row" style="justify-content:center;">
-        <button class="btn btn-green" data-sfx="coin" onclick="finishAdFlow()">Done / Close Ad</button>
-      </div>
-    </div>
-  </div>
-
-  <div class="modal-backdrop" id="createIdModal">
-    <div class="modal">
-      <h2 style="margin-top:0;">Create / Rejoin ID</h2>
-      <p style="color:var(--muted);font-size:13px;">One handle cannot create a second account. Enter the exact same User ID, Display Name, and Handle on another device to rejoin.</p>
-      <label>User ID</label>
-      <input id="inpUserId" placeholder="User ID" />
-      <label>Display Name (hidden for owner handle)</label>
-      <input id="inpName" placeholder="Display Name" />
-      <label>Handle</label>
-      <input id="inpHandle" placeholder="your_handle" />
-      <label>Logo URL (optional)</label>
-      <input id="inpLogo" placeholder="/static/logo.png?v=4" />
-      <label id="ownerPassLabel" style="display:none;">Owner Secret Key (required for qazwsx6x6)</label>
-      <input id="inpOwnerSecret" type="password" placeholder="Enter OWNER_SECRET" style="display:none;" />
-      <div class="row" style="margin-top:16px;justify-content:flex-end;">
-        <button class="btn btn-green" data-sfx="auth" onclick="createId()">Enter Arena</button>
-      </div>
+      <h3 style="margin:0;">Sponsored Reward Ad</h3>
+      <div id="adTimerText" class="meta" style="margin-top:4px;">Please wait 5s...</div>
+      <div id="rewardAdSlot" class="ad-slot" style="margin:12px auto;"></div>
+      <button id="claimRewardBtn" type="button" disabled onclick="claimReward()">Claim +25 Coins</button>
+      <button type="button" class="secondary" style="margin-left:6px;" onclick="closeAdOverlay()">Close</button>
     </div>
   </div>
 
   <div id="toast"></div>
 
   <script>
-    const OWNER_HANDLE = "{{ owner_handle }}";
-    let audioCtx = null, bgTimer = null, bgEnabled = false, adPausedBg = false;
-    let adStartMs = 0, ledgerOpen = false;
+    const ADSTERRA_KEY = {{ adsterra_key|tojson }};
+    const ADSTERRA_SRC = {{ adsterra_src|tojson }};
+    const RAW_POSTS = {{ posts|tojson }};
+    let currentUser = {{ current_user|tojson }};
+    let isSwitchingId = false, authModalLocked = true, activeRoom = "ALL";
+    let audioCtx = null, musicTimer = null, musicEnabled = false, pausedByAd = false;
 
-    function playSfx(kind = "tap") {
-      try {
-        audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
-        if (audioCtx.state === "suspended") audioCtx.resume();
-        const now = audioCtx.currentTime;
-        const patterns = {
-          coin: [[587.33, 0, 0.08, "sine"], [880, 0.06, 0.1, "sine"], [1174.66, 0.12, 0.16, "triangle"]],
-          buy: [[440, 0, 0.07, "square"], [659.25, 0.06, 0.12, "triangle"]],
-          post: [[392, 0, 0.07, "triangle"], [523.25, 0.06, 0.11, "sine"]],
-          edit: [[493.88, 0, 0.06, "triangle"], [440, 0.05, 0.08, "sine"]],
-          delete: [[260, 0, 0.09, "sawtooth"], [150, 0.07, 0.15, "sawtooth"]],
-          like: [[523.25, 0, 0.06, "sine"], [783.99, 0.05, 0.09, "sine"]],
-          dislike: [[311.13, 0, 0.07, "triangle"], [220, 0.06, 0.12, "sawtooth"]],
-          reply: [[659.25, 0, 0.05, "sine"], [783.99, 0.04, 0.08, "sine"]],
-          ad: [[293.66, 0, 0.09, "sawtooth"], [440, 0.08, 0.14, "triangle"]],
-          auth: [[330, 0, 0.08, "triangle"], [440, 0.07, 0.08, "triangle"], [659.25, 0.14, 0.18, "sine"]],
-          music: [[261.63, 0, 0.08, "sine"], [523.25, 0.06, 0.12, "triangle"]],
-          nav: [[420, 0, 0.045, "sine"]],
-          toggle: [[360, 0, 0.05, "triangle"], [480, 0.04, 0.06, "triangle"]],
-          save: [[587.33, 0, 0.06, "triangle"], [783.99, 0.05, 0.1, "sine"]],
-          tap: [[340, 0, 0.05, "triangle"]],
-        };
-        const seq = patterns[kind] || patterns.tap;
-        seq.forEach(([freq, delay, dur, type]) => {
-          const osc = audioCtx.createOscillator();
-          const gain = audioCtx.createGain();
-          osc.type = type;
-          osc.frequency.setValueAtTime(freq, now + delay);
-          gain.gain.setValueAtTime(type === "sawtooth" ? 0.035 : 0.06, now + delay);
-          gain.gain.exponentialRampToValueAtTime(0.0001, now + delay + dur);
-          osc.connect(gain); gain.connect(audioCtx.destination);
-          osc.start(now + delay); osc.stop(now + delay + dur + 0.02);
-        });
-      } catch {}
+    function showToast(text) {
+      const el = document.getElementById("toast");
+      el.textContent = text;
+      el.style.display = "block";
+      clearTimeout(showToast._t);
+      showToast._t = setTimeout(() => { el.style.display = "none"; }, 2600);
     }
 
-    document.addEventListener("click", (e) => {
-      const btn = e.target.closest("button");
-      if (btn) playSfx(btn.dataset.sfx || "tap");
+    function ensureAudio() {
+      const Ctx = window.AudioContext || window.webkitAudioContext;
+      if (!Ctx) return null;
+      if (!audioCtx) audioCtx = new Ctx();
+      if (audioCtx.state === "suspended") audioCtx.resume();
+      return audioCtx;
+    }
+
+    function playSfx(freq = 540, duration = 0.08) {
+      const ctx = ensureAudio();
+      if (!ctx) return;
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = "sine";
+      osc.frequency.value = freq;
+      gain.gain.setValueAtTime(0.035, ctx.currentTime);
+      gain.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + duration);
+      osc.connect(gain); gain.connect(ctx.destination);
+      osc.start(); osc.stop(ctx.currentTime + duration);
+    }
+
+    function startMusic() {
+      if (musicTimer) return;
+      const notes = [220, 261.63, 293.66, 329.63, 392.0];
+      let i = 0;
+      musicTimer = setInterval(() => {
+        if (!musicEnabled) return;
+        const ctx = ensureAudio();
+        if (!ctx) return;
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = "triangle";
+        osc.frequency.value = notes[i % notes.length];
+        gain.gain.setValueAtTime(0.02, ctx.currentTime);
+        gain.gain.exponentialRampToValueAtTime(0.0001, ctx.currentTime + 0.42);
+        osc.connect(gain); gain.connect(ctx.destination);
+        osc.start(); osc.stop(ctx.currentTime + 0.45);
+        i++;
+      }, 620);
+    }
+
+    function stopMusic() {
+      if (musicTimer) { clearInterval(musicTimer); musicTimer = null; }
+    }
+
+    function updateMusicBtn() {
+      document.getElementById("musicBtn").textContent = musicEnabled ? "Music: ON" : "Music: OFF";
+    }
+
+    function toggleBgMusic() {
+      musicEnabled = !musicEnabled;
+      pausedByAd = false;
+      if (musicEnabled) { startMusic(); playSfx(660, 0.08); }
+      else { stopMusic(); }
+      updateMusicBtn();
+    }
+
+    function renderUserUI() {
+      const switchBtn = document.getElementById("switchIdBtn");
+      if (currentUser) {
+        document.getElementById("userBadge").textContent = "ID: @" + currentUser.user_id;
+        document.getElementById("badgePill").textContent = "Badge: " + (currentUser.equipped_badge || "Rookie");
+        document.getElementById("coinsBadge").textContent = "Coins: " + currentUser.coins;
+        document.getElementById("flexBadge").textContent = "Flex: " + currentUser.flex_score;
+        switchBtn.classList.remove("hidden");
+      } else {
+        document.getElementById("userBadge").textContent = "ID: Not Logged In";
+        document.getElementById("badgePill").textContent = "Badge: Rookie";
+        document.getElementById("coinsBadge").textContent = "Coins: 0";
+        document.getElementById("flexBadge").textContent = "Flex: 0";
+        switchBtn.classList.add("hidden");
+      }
+    }
+
+    // Logged out / first login => NO X, NO backdrop, NO Escape.
+    // Logged in + Switch ID => X visible; cancel keeps currentUser untouched.
+    function syncAuthModalLock() {
+      const hasSession = Boolean(currentUser && currentUser.user_id);
+      authModalLocked = !(hasSession && isSwitchingId);
+      document.getElementById("authCloseBtn").classList.toggle("hidden", authModalLocked);
+      document.getElementById("authTitle").textContent =
+        hasSession && isSwitchingId ? "Switch Arena ID" : "Enter Your Arena ID";
+      document.getElementById("authSubtitle").textContent =
+        hasSession && isSwitchingId
+          ? "Current ID: @" + currentUser.user_id + " (cancel karne ke liye × dabao)."
+          : "Pehli baar login ke liye ID zaroori hai.";
+    }
+
+    function openAuthModal({ switching = false } = {}) {
+      if (switching && !currentUser) return;
+      isSwitchingId = Boolean(switching);
+      document.getElementById("authMsg").textContent = "";
+      document.getElementById("loginIdInput").value = "";
+      syncAuthModalLock();
+      document.getElementById("authModal").classList.add("open");
+      setTimeout(() => document.getElementById("loginIdInput").focus(), 40);
+    }
+
+    function closeAuthModal() {
+      if (authModalLocked) return;
+      isSwitchingId = false;
+      document.getElementById("authModal").classList.remove("open");
+    }
+
+    document.getElementById("authModal").addEventListener("click", (e) => {
+      if (e.target.id === "authModal" && !authModalLocked) closeAuthModal();
+    });
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && !authModalLocked) closeAuthModal();
     });
 
-    function startBgSound() {
-      if (bgTimer) return;
-      try {
-        audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
-        const prog = [
-          [110.0, 220.0, 261.63, 329.63, 440.0],
-          [87.31, 174.61, 220.0, 261.63, 349.23],
-          [98.0, 196.0, 246.94, 293.66, 392.0],
-          [123.47, 246.94, 329.63, 392.0, 493.88],
-        ];
-        let step = 0;
-        bgTimer = setInterval(() => {
-          if (!bgEnabled || adPausedBg || !audioCtx) return;
-          if (audioCtx.state === "suspended") audioCtx.resume();
-          const now = audioCtx.currentTime;
-          const bar = prog[Math.floor(step / 8) % prog.length];
-          const sub = bar[0];
-          const arp = bar[1 + (step % 4)];
-
-          if (step % 4 === 0) {
-            [bar[1], bar[2], bar[3]].forEach((f) => {
-              const pad = audioCtx.createOscillator();
-              const pGain = audioCtx.createGain();
-              pad.type = "sine";
-              pad.frequency.setValueAtTime(f, now);
-              pGain.gain.setValueAtTime(0.016, now);
-              pGain.gain.exponentialRampToValueAtTime(0.0002, now + 0.95);
-              pad.connect(pGain); pGain.connect(audioCtx.destination);
-              pad.start(now); pad.stop(now + 1.0);
-            });
-          }
-
-          [[arp, "triangle", 0.032, 0.24], [sub, "sine", 0.045, 0.28]].forEach(([f, t, v, d]) => {
-            const osc = audioCtx.createOscillator();
-            const flt = audioCtx.createBiquadFilter();
-            const gain = audioCtx.createGain();
-            osc.type = t;
-            osc.frequency.setValueAtTime(f, now);
-            flt.type = "lowpass";
-            flt.frequency.setValueAtTime(t === "sine" ? 220 : 1800, now);
-            gain.gain.setValueAtTime(v, now);
-            gain.gain.exponentialRampToValueAtTime(0.0001, now + d);
-            osc.connect(flt); flt.connect(gain); gain.connect(audioCtx.destination);
-            osc.start(now); osc.stop(now + d + 0.02);
-          });
-
-          if (step % 2 === 1) {
-            const hat = audioCtx.createOscillator();
-            const hGain = audioCtx.createGain();
-            hat.type = "square";
-            hat.frequency.setValueAtTime(6400, now);
-            hGain.gain.setValueAtTime(0.008, now);
-            hGain.gain.exponentialRampToValueAtTime(0.0001, now + 0.04);
-            hat.connect(hGain); hGain.connect(audioCtx.destination);
-            hat.start(now); hat.stop(now + 0.05);
-          }
-
-          step += 1;
-        }, 230);
-      } catch {}
-    }
-
-    function toggleBgSound() {
-      bgEnabled = !bgEnabled;
-      if (bgEnabled) startBgSound();
-      renderHeaderActions(window._lastState?.user);
-      toast(bgEnabled ? "Music ON" : "Music OFF");
-    }
-
-    function toggleLedger() {
-      ledgerOpen = !ledgerOpen;
-      document.getElementById("ledgerContainer").style.display = ledgerOpen ? "block" : "none";
-      document.getElementById("ledgerToggleBtn").textContent = ledgerOpen ? "Hide Ledger" : "Open Ledger";
-    }
-
-    function switchMobileTab(tab) {
-      document.querySelectorAll(".mobile-nav button").forEach(b => b.classList.toggle("active", b.dataset.nav === tab));
-      document.querySelectorAll(".tab-panel").forEach(p => {
-        p.classList.toggle("hidden-mobile", tab !== "arena" && p.dataset.tab !== tab);
-      });
-    }
-
-    function toast(msg, isErr = false) {
-      const el = document.getElementById("toast");
-      el.textContent = msg;
-      el.style.borderColor = isErr ? "#ef4444" : "#22c55e";
-      el.style.display = "block";
-      clearTimeout(window._t);
-      window._t = setTimeout(() => { el.style.display = "none"; }, 3200);
-    }
-
-    async function api(url, opts = {}) {
-      const res = await fetch(url, {
+    async function submitLogin() {
+      const val = document.getElementById("loginIdInput").value;
+      const res = await fetch("/api/login", {
+        method: "POST",
         headers: { "Content-Type": "application/json" },
-        credentials: "same-origin",
-        ...opts,
+        body: JSON.stringify({ user_id: val }),
       });
-      const text = await res.text();
-      let data;
-      try { data = JSON.parse(text); } catch { throw new Error("Non-JSON response from server."); }
-      if (!res.ok || data.ok === false) throw new Error(data.error || "Request failed.");
-      return data;
-    }
-
-    function isOwnerH(h) { return (h || "").toLowerCase() === OWNER_HANDLE.toLowerCase(); }
-    function esc(s) { return String(s || "").replace(/[&<>"']/g, m => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[m])); }
-
-    function renderHeaderActions(u) {
-      const soundBtn = `<button class="btn btn-ghost" data-sfx="music" onclick="toggleBgSound()">${bgEnabled ? "Music: ON" : "Music: OFF"}</button>`;
-      if (!u) {
-        document.getElementById("headerActions").innerHTML = soundBtn + `<button class="btn" data-sfx="auth" onclick="modalShow()">Create ID</button>`;
+      const data = await res.json();
+      if (!res.ok || !data.ok) {
+        document.getElementById("authMsg").textContent = data.error || "Login failed.";
         return;
       }
-      const owner8 = u.is_verified_owner ? `<button class="btn btn-8-3d" data-sfx="coin" title="Owner Secret +500 ADCON" onclick="claimOwner8()">8</button>` : "";
-      const switchBtn = `<button class="btn btn-ghost" data-sfx="auth" onclick="logout()">Switch ID</button>`;
-      document.getElementById("headerActions").innerHTML = soundBtn + owner8 + switchBtn;
+      currentUser = data.user;
+      isSwitchingId = false;
+      renderUserUI();
+      playSfx(740, 0.12);
+      document.getElementById("authModal").classList.remove("open");
+      showToast("Logged in as @" + currentUser.user_id);
     }
 
-    function renderComments(list, postId) {
-      return (list || []).map(c => `
-        <div class="comment-node">
-          <div class="row" style="justify-content:space-between;">
-            <div class="row" style="gap:6px;">
-              <img class="avatar-sm" src="${esc(c.author_logo)}" alt="" />
-              ${c.is_owner ? '<span class="badge-owner-3d">OWNER</span>' : `<b>${esc(c.author_name)}</b>`}
-              ${c.edited ? '<small style="color:var(--muted);">(edited)</small>' : ''}
-            </div>
-            ${c.can_edit ? `<div class="row" style="gap:5px;">
-              <button class="btn btn-ghost btn-sm" data-sfx="edit" onclick="editItem('comment', ${c.id})">Edit</button>
-              <button class="btn btn-red btn-sm" data-sfx="delete" onclick="deleteItem('comment', ${c.id})">Delete</button>
-            </div>` : ''}
-          </div>
-          <div style="margin:5px 0;">${esc(c.content)}</div>
-          ${c.image_url ? `<img class="reply-img" src="${esc(c.image_url)}" alt="Reply image" />` : ''}
-          <div class="row" style="gap:5px;margin-top:6px;">
-            <button class="btn btn-ghost btn-sm ${c.my_reaction === 'like' ? 'btn-active' : ''}" data-sfx="like" onclick="reactItem('comment', ${c.id}, 'like')">Like (${c.likes})</button>
-            <button class="btn btn-ghost btn-sm ${c.my_reaction === 'dislike' ? 'btn-active' : ''}" data-sfx="dislike" onclick="reactItem('comment', ${c.id}, 'dislike')">Dislike (${c.dislikes})</button>
-            <input id="r-inp-${c.id}" placeholder="Reply text or image..." style="width:155px;padding:5px 8px;font-size:12px;" />
-            <input id="r-file-${c.id}" type="file" accept="image/*" style="max-width:150px;font-size:11px;" />
-            <button class="btn btn-ghost btn-sm" data-sfx="reply" onclick="addComment(${postId}, ${c.id})">Reply</button>
-          </div>
-          <div class="comment-children">${renderComments(c.replies, postId)}</div>
-        </div>
-      `).join("");
-    }
-
-    function renderState(s) {
-      window._lastState = s;
-      const u = s.user;
-      const modal = document.getElementById("createIdModal");
-      if (!u) {
-        modal.style.display = "flex";
-        document.getElementById("identityDisplay").textContent = "Not signed in";
-        document.getElementById("ownerBadgeSlot").innerHTML = "";
-        document.getElementById("kingBadgeSlot").innerHTML = "";
-        document.getElementById("tagBadgeSlot").innerHTML = "";
-      } else {
-        modal.style.display = "none";
-        document.getElementById("userLogoImg").src = u.logo_url || "/static/logo.png?v=4";
-        document.getElementById("identityDisplay").textContent = isOwnerH(u.handle) ? ("@" + u.handle) : `${u.display_name || u.user_id} (@${u.handle})`;
-        document.getElementById("ownerBadgeSlot").innerHTML = u.is_owner_handle ? `<span class="badge-owner-3d">OWNER</span>` : "";
-        document.getElementById("kingBadgeSlot").innerHTML = (!u.is_owner_handle && s.king_name && s.king_name === u.display_name) ? `<span class="badge-king">KING #1</span>` : "";
-        document.getElementById("tagBadgeSlot").innerHTML = `<span class="badge-tag">${esc(u.active_tag || "Rookie")}</span>`;
-        document.getElementById("stBalance").textContent = u.balance;
-        document.getElementById("stBurned").textContent = u.burned;
-        document.getElementById("stScore").textContent = u.score;
-      }
-      renderHeaderActions(u);
-
-      document.getElementById("titlesBody").innerHTML = s.titles.map(t => `
-        <tr>
-          <td><b>${esc(t.tag_name)}</b></td>
-          <td>${t.price}</td>
-          <td>${t.copies_sold}/${t.max_copies}</td>
-          <td>${t.owner_handle ? (isOwnerH(t.owner_handle) ? '<span class="badge-owner-3d">OWNER</span>' : '@' + esc(t.owner_handle)) : '-'}</td>
-          <td><button class="btn btn-sm" data-sfx="buy" ${t.copies_sold >= t.max_copies ? 'disabled' : ''} onclick="buyTitle('${t.tag_key}')">Buy</button></td>
-        </tr>
-      `).join("") || `<tr><td colspan="5">No titles</td></tr>`;
-
-      document.getElementById("leaderBody").innerHTML = s.leaderboard.map((p, i) => `
-        <tr>
-          <td>${i === 0 ? '<span class="badge-king">KING #1</span>' : '#' + (i + 1)}</td>
-          <td><div class="row" style="gap:7px;"><img class="avatar-sm" src="${esc(p.logo_url)}" alt="" /><b>${esc(p.display_name)}</b></div></td>
-          <td><span class="badge-tag">${esc(p.active_tag)}</span></td>
-          <td>${p.balance}</td>
-        </tr>
-      `).join("") || `<tr><td colspan="4">No players</td></tr>`;
-
-      document.getElementById("postsList").innerHTML = (s.posts || []).map(po => `
-        <div class="post-box">
-          <div class="row" style="justify-content:space-between;">
-            <div class="row" style="gap:8px;">
-              <img class="avatar-sm" src="${esc(po.author_logo)}" alt="" />
-              ${po.is_owner ? '<span class="badge-owner-3d">OWNER</span>' : `<b>${esc(po.author_name)}</b>`}
-              <span class="badge-tag">${esc(po.author_tag)}</span>
-              ${po.edited ? '<small style="color:var(--muted);">(edited)</small>' : ''}
-            </div>
-            ${po.can_edit ? `<div class="row" style="gap:6px;">
-              <button class="btn btn-ghost btn-sm" data-sfx="edit" onclick="editItem('post', ${po.id})">Edit</button>
-              <button class="btn btn-red btn-sm" data-sfx="delete" onclick="deleteItem('post', ${po.id})">Delete</button>
-            </div>` : ''}
-          </div>
-          <div style="margin:8px 0;">${esc(po.content)}</div>
-          ${po.image_url ? `<img class="post-img" src="${esc(po.image_url)}" alt="Post image" />` : ''}
-          <div class="row" style="gap:6px;margin-top:8px;">
-            <button class="btn btn-ghost btn-sm ${po.my_reaction === 'like' ? 'btn-active' : ''}" data-sfx="like" onclick="reactItem('post', ${po.id}, 'like')">Like (${po.likes})</button>
-            <button class="btn btn-ghost btn-sm ${po.my_reaction === 'dislike' ? 'btn-active' : ''}" data-sfx="dislike" onclick="reactItem('post', ${po.id}, 'dislike')">Dislike (${po.dislikes})</button>
-            <input id="c-inp-${po.id}" placeholder="Comment text or image..." style="flex:1;min-width:140px;padding:6px 10px;" />
-            <input id="c-file-${po.id}" type="file" accept="image/*" style="max-width:155px;font-size:12px;" />
-            <button class="btn btn-sm" data-sfx="reply" onclick="addComment(${po.id}, null)">Comment</button>
-          </div>
-          ${renderComments(po.comments, po.id)}
-        </div>
-      `).join("") || `<div style="color:var(--muted);">No posts yet.</div>`;
-
-      document.getElementById("ledgerBody").innerHTML = s.ledger.map(l => `
-        <tr>
-          <td>${esc(l.kind)}</td>
-          <td>${l.delta >= 0 ? "+" + l.delta : l.delta}</td>
-          <td>${l.balance_after}</td>
-          <td>${esc(l.note)}</td>
-        </tr>
-      `).join("") || `<tr><td colspan="4">No entries</td></tr>`;
-    }
-
-    function modalShow() { document.getElementById("createIdModal").style.display = "flex"; }
-
-    document.getElementById("inpHandle").addEventListener("input", (e) => {
-      const owner = isOwnerH(e.target.value.trim());
-      document.getElementById("ownerPassLabel").style.display = owner ? "block" : "none";
-      document.getElementById("inpOwnerSecret").style.display = owner ? "block" : "none";
-    });
-
-    function startAdFlow() {
-      adPausedBg = true;
-      adStartMs = Date.now();
-      document.getElementById("adOverlay").style.display = "flex";
-    }
-
-    async function finishAdFlow() {
-      const elapsedSec = Math.max(1, Math.min(60, Math.round((Date.now() - (adStartMs || Date.now())) / 1000)));
-      document.getElementById("adOverlay").style.display = "none";
-      adPausedBg = false;
-      try {
-        const data = await api("/api/ad", { method: "POST", body: JSON.stringify({ seconds: elapsedSec }) });
-        playSfx("coin");
-        renderState(data);
-        toast(`Ad reward: +${elapsedSec} ADCON`);
-      } catch (err) { toast(err.message, true); }
-    }
-
-    async function fileToDataUrl(file, maxBytes = 350 * 1024) {
-      if (!file) return "";
-      if (file.size > maxBytes) throw new Error("Image file must be <= 350 KB.");
-      return await new Promise((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(reader.result);
-        reader.onerror = reject;
-        reader.readAsDataURL(file);
+    function hydrateFeedText() {
+      const cards = document.querySelectorAll("#feedList .post");
+      cards.forEach((card, idx) => {
+        const body = card.querySelector(".post-body");
+        if (body && RAW_POSTS[idx]) body.textContent = RAW_POSTS[idx].content;
       });
     }
 
-    async function loadState() {
-      try { renderState(await api("/api/state")); } catch (err) { toast(err.message, true); }
+    function switchView(view) {
+      ["feed", "dm", "shop", "polls", "profile"].forEach((v) => {
+        document.getElementById(v + "View").classList.toggle("hidden", v !== view);
+      });
+      if (view === "dm" || view === "profile") {
+        if (!currentUser) { openAuthModal({ switching: false }); return; }
+        if (view === "dm") loadDms();
+      }
     }
 
-    async function createId() {
-      try {
-        const body = {
-          user_id: document.getElementById("inpUserId").value.trim(),
-          display_name: document.getElementById("inpName").value.trim(),
-          handle: document.getElementById("inpHandle").value.trim(),
-          logo_url: document.getElementById("inpLogo").value.trim() || "/static/logo.png?v=4",
-          owner_secret: document.getElementById("inpOwnerSecret").value,
-        };
-        renderState(await api("/api/create-id", { method: "POST", body: JSON.stringify(body) }));
-        toast("Arena ready.");
-      } catch (err) { toast(err.message, true); }
+    function selectRoom(room, btn) {
+      activeRoom = room;
+      document.querySelectorAll(".nav-btn[data-room]").forEach((b) => b.classList.remove("active"));
+      if (btn) btn.classList.add("active");
+      switchView("feed");
+      filterFeed();
     }
 
-    async function saveLogo() {
-      try {
-        let logo_url = document.getElementById("logoUrlInp").value.trim();
-        const file = document.getElementById("logoFileInp").files[0];
-        if (file) logo_url = await fileToDataUrl(file, 250 * 1024);
-        renderState(await api("/api/profile/logo", { method: "POST", body: JSON.stringify({ logo_url }) }));
-        toast("ID logo updated.");
-      } catch (err) { toast(err.message, true); }
+    function filterFeed() {
+      const q = (document.getElementById("feedSearch").value || "").trim().toLowerCase();
+      document.querySelectorAll("#feedList .post").forEach((p) => {
+        const roomOk = activeRoom === "ALL" || p.dataset.room === activeRoom;
+        const textOk = !q || (p.dataset.text || "").includes(q);
+        p.classList.toggle("hidden", !(roomOk && textOk));
+      });
     }
 
     async function createPost() {
-      try {
-        const content = document.getElementById("postInput").value.trim();
-        const file = document.getElementById("postFileInp").files[0];
-        const image_url = file ? await fileToDataUrl(file, 350 * 1024) : "";
-        if (!content && !image_url) return;
-        renderState(await api("/api/posts", { method: "POST", body: JSON.stringify({ content: content || "Flex", image_url }) }));
-        document.getElementById("postInput").value = "";
-        document.getElementById("postFileInp").value = "";
-        toast("Posted.");
-      } catch (err) { toast(err.message, true); }
+      if (!currentUser) { openAuthModal({ switching: false }); return; }
+      const content = document.getElementById("postInput").value;
+      const room = document.getElementById("postRoom").value;
+      const res = await fetch("/api/posts", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ content, room }),
+      });
+      const data = await res.json();
+      const msg = document.getElementById("postMsg");
+      if (!res.ok || !data.ok) {
+        msg.className = "msg err"; msg.textContent = data.error || "Failed.";
+        return;
+      }
+      playSfx(620, 0.08);
+      location.reload();
     }
 
-    async function addComment(post_id, parent_comment_id) {
-      try {
-        const inp = document.getElementById(parent_comment_id ? `r-inp-${parent_comment_id}` : `c-inp-${post_id}`);
-        const fileInp = document.getElementById(parent_comment_id ? `r-file-${parent_comment_id}` : `c-file-${post_id}`);
-        const content = (inp?.value || "").trim();
-        const file = fileInp?.files?.[0];
-        const image_url = file ? await fileToDataUrl(file, 350 * 1024) : "";
-        if (!content && !image_url) return;
-        renderState(await api("/api/comments", {
-          method: "POST",
-          body: JSON.stringify({ post_id, parent_comment_id, content: content || "Image", image_url }),
-        }));
-        if (inp) inp.value = "";
-        if (fileInp) fileInp.value = "";
-        toast(parent_comment_id ? "Reply posted." : "Comment posted.");
-      } catch (err) { toast(err.message, true); }
+    async function reactPost(postId, kind, btn) {
+      if (!currentUser) { openAuthModal({ switching: false }); return; }
+      const res = await fetch(`/api/posts/${postId}/react`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ kind }),
+      });
+      const data = await res.json();
+      if (res.ok && data.ok) {
+        const card = btn.closest(".post");
+        card.querySelectorAll(".cnt")[0].textContent = data.post.likes;
+        card.querySelectorAll(".cnt")[1].textContent = data.post.flexes;
+        playSfx(kind === "flex" ? 880 : 540, 0.08);
+        showToast(kind === "flex" ? "Flex sent!" : "Liked!");
+      } else {
+        showToast(data.error || "Reaction skipped.");
+      }
     }
 
-    async function editItem(kind, id) {
-      const content = prompt("Edit text:");
-      if (!content || !content.trim()) return;
-      try {
-        renderState(await api("/api/social/edit", { method: "POST", body: JSON.stringify({ kind, id, content: content.trim() }) }));
-        toast("Updated.");
-      } catch (err) { toast(err.message, true); }
+    async function loadDms() {
+      const peer = document.getElementById("dmPeerInput").value.trim();
+      const q = peer ? `?peer=${encodeURIComponent(peer)}` : "";
+      const res = await fetch("/api/dms" + q);
+      const data = await res.json();
+      const box = document.getElementById("dmList");
+      box.innerHTML = "";
+      if (!res.ok || !data.ok) return;
+      data.messages.forEach((m) => {
+        const div = document.createElement("div");
+        div.className = "post";
+        const meta = document.createElement("div");
+        meta.className = "meta";
+        meta.textContent = `@${m.sender_id} → @${m.recipient_id} · ${m.created_at}`;
+        const body = document.createElement("div");
+        body.textContent = m.content;
+        div.appendChild(meta); div.appendChild(body);
+        box.appendChild(div);
+      });
     }
 
-    async function deleteItem(kind, id) {
-      if (!confirm("Delete this item?")) return;
-      try {
-        renderState(await api("/api/social/delete", { method: "POST", body: JSON.stringify({ kind, id }) }));
-        toast("Deleted.");
-      } catch (err) { toast(err.message, true); }
+    async function sendDm() {
+      if (!currentUser) { openAuthModal({ switching: false }); return; }
+      const recipient_id = document.getElementById("dmPeerInput").value;
+      const content = document.getElementById("dmTextInput").value;
+      const res = await fetch("/api/dms", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ recipient_id, content }),
+      });
+      const data = await res.json();
+      const msg = document.getElementById("dmMsg");
+      if (!res.ok || !data.ok) {
+        msg.className = "msg err"; msg.textContent = data.error || "DM failed.";
+        return;
+      }
+      msg.className = "msg"; msg.textContent = "Sent!";
+      document.getElementById("dmTextInput").value = "";
+      playSfx(580, 0.07);
+      loadDms();
     }
 
-    async function reactItem(target_type, target_id, kind) {
-      try {
-        renderState(await api("/api/social/react", { method: "POST", body: JSON.stringify({ target_type, target_id, kind }) }));
-      } catch (err) { toast(err.message, true); }
+    async function buyItem(itemId) {
+      if (!currentUser) { openAuthModal({ switching: false }); return; }
+      const res = await fetch("/api/shop/buy", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ item_id: itemId }),
+      });
+      const data = await res.json();
+      const msg = document.getElementById("shopMsg");
+      if (!res.ok || !data.ok) {
+        msg.className = "msg err"; msg.textContent = data.error || "Unlock failed.";
+        return;
+      }
+      currentUser = data.user;
+      renderUserUI();
+      msg.className = "msg"; msg.textContent = "Unlocked: " + currentUser.equipped_badge;
+      playSfx(820, 0.12);
     }
 
-    async function logout() { await api("/api/logout", { method: "POST" }); loadState(); }
-    async function claimOwner8() { try { renderState(await api("/api/owner/claim-8", { method: "POST" })); toast("Owner +500 ADCON."); } catch (e) { toast(e.message, true); } }
-    async function buyTitle(tag_key) { try { renderState(await api("/api/titles/buy", { method: "POST", body: JSON.stringify({ tag_key }) })); toast("Title purchased."); } catch (e) { toast(e.message, true); } }
+    async function votePoll(pollId, choice, btn) {
+      if (!currentUser) { openAuthModal({ switching: false }); return; }
+      const res = await fetch(`/api/polls/${pollId}/vote`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ choice }),
+      });
+      const data = await res.json();
+      if (res.ok && data.ok) {
+        const box = btn.closest(".poll-box");
+        box.querySelector(".va").textContent = data.poll.votes_a;
+        box.querySelector(".vb").textContent = data.poll.votes_b;
+        playSfx(700, 0.08);
+        showToast("Vote recorded!");
+      } else {
+        showToast(data.error || "Vote failed.");
+      }
+    }
 
-    loadState();
+    async function saveBio() {
+      if (!currentUser) { openAuthModal({ switching: false }); return; }
+      const bio = document.getElementById("bioInput").value;
+      const res = await fetch("/api/profile", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ bio }),
+      });
+      const data = await res.json();
+      const msg = document.getElementById("bioMsg");
+      if (res.ok && data.ok) {
+        currentUser = data.user;
+        msg.className = "msg"; msg.textContent = "Saved!";
+      } else {
+        msg.className = "msg err"; msg.textContent = data.error || "Failed.";
+      }
+    }
+
+    function buildAdsterraIframe() {
+      const iframe = document.createElement("iframe");
+      iframe.style.width = "300px";
+      iframe.style.height = "250px";
+      iframe.style.border = "0";
+      iframe.setAttribute("sandbox", "allow-scripts allow-same-origin allow-popups");
+      iframe.srcdoc = `
+        <!doctype html>
+        <html><body style="margin:0;display:flex;align-items:center;justify-content:center;background:#070d1d;overflow:hidden;">
+          <script>
+            atOptions = {
+              'key': '${ADSTERRA_KEY}',
+              'format': 'iframe',
+              'height': 250,
+              'width': 300,
+              'params': {}
+            };
+          <\/script>
+          <script data-cfasync="false" src="${ADSTERRA_SRC}"><\/script>
+        </body></html>
+      `;
+      return iframe;
+    }
+
+    function mountPermanentBanner() {
+      const host = document.getElementById("permanentBannerSlot");
+      if (!host || host.dataset.mounted === "1") return;
+      host.innerHTML = "";
+      host.appendChild(buildAdsterraIframe());
+      host.dataset.mounted = "1";
+    }
+
+    let adTimer = null;
+    function startWatchAd() {
+      if (!currentUser) { openAuthModal({ switching: false }); return; }
+      if (musicEnabled) {
+        pausedByAd = true;
+        musicEnabled = false;
+        stopMusic();
+        updateMusicBtn();
+      }
+      const slot = document.getElementById("rewardAdSlot");
+      slot.innerHTML = "";
+      slot.appendChild(buildAdsterraIframe());
+
+      const claimBtn = document.getElementById("claimRewardBtn");
+      const timerTxt = document.getElementById("adTimerText");
+      claimBtn.disabled = true;
+
+      let left = 5;
+      timerTxt.textContent = `Please wait ${left}s...`;
+      clearInterval(adTimer);
+      adTimer = setInterval(() => {
+        left -= 1;
+        if (left > 0) timerTxt.textContent = `Please wait ${left}s...`;
+        else {
+          clearInterval(adTimer);
+          timerTxt.textContent = "Ad complete! Claim your reward.";
+          claimBtn.disabled = false;
+        }
+      }, 1000);
+      document.getElementById("adOverlay").classList.add("open");
+    }
+
+    function closeAdOverlay() {
+      clearInterval(adTimer);
+      document.getElementById("adOverlay").classList.remove("open");
+      if (pausedByAd) {
+        pausedByAd = false;
+        musicEnabled = true;
+        startMusic();
+        updateMusicBtn();
+      }
+    }
+
+    async function claimReward() {
+      const res = await fetch("/api/reward-ad", { method: "POST" });
+      const data = await res.json();
+      if (res.ok && data.ok) {
+        currentUser = data.user;
+        renderUserUI();
+        playSfx(920, 0.14);
+        showToast("+25 Coins claimed!");
+      }
+      closeAdOverlay();
+    }
+
+    document.addEventListener("DOMContentLoaded", () => {
+      renderUserUI();
+      hydrateFeedText();
+      mountPermanentBanner();
+      if (!currentUser) openAuthModal({ switching: false });
+    });
   </script>
 </body>
 </html>
 """
 
-
-@app.route("/")
-def index():
-    return render_template_string(HTML_PAGE, season=SEASON_NAME, owner_handle=OWNER_HANDLE)
-
-
-@app.route("/api/state")
-def api_state():
-    return jsonify(build_state_payload(get_session()))
-
-
-@app.route("/api/create-id", methods=["POST"])
-def api_create_id():
-    data = request.get_json(silent=True) or {}
-    user_id = (data.get("user_id") or "").strip()
-    handle = (data.get("handle") or "").strip().lstrip("@")
-    display_name = (data.get("display_name") or "").strip() or handle
-    logo_url = sanitize_image(data.get("logo_url") or "/static/logo.png", True)
-    owner_secret = data.get("owner_secret") or ""
-
-    if not user_id or not handle:
-        return jsonify({"ok": False, "error": "User ID and handle are required."}), 400
-    if handle.lower() in RESERVED_WORDS and not is_owner_handle_str(handle):
-        return jsonify({"ok": False, "error": "Reserved handle is not allowed."}), 400
-
-    owner_h = is_owner_handle_str(handle)
-    verified_owner = False
-    if owner_h:
-        if not hmac.compare_digest(owner_secret, OWNER_SECRET):
-            return jsonify({"ok": False, "error": "Invalid OWNER_SECRET for owner handle."}), 403
-        verified_owner = True
-
-    conn = get_db()
-    existing_h = conn.execute("SELECT * FROM users WHERE lower(handle) = lower(?)", (handle,)).fetchone()
-    existing_id = conn.execute("SELECT * FROM users WHERE user_id = ?", (user_id,)).fetchone()
-
-    if existing_h:
-        if verified_owner:
-            conn.execute("UPDATE users SET display_name = ?, logo_url = ? WHERE user_id = ?", (display_name, logo_url, existing_h["user_id"]))
-            user_id = existing_h["user_id"]
-        else:
-            if existing_h["user_id"] == user_id and existing_h["display_name"].strip().lower() == display_name.strip().lower():
-                conn.execute("UPDATE users SET logo_url = ? WHERE user_id = ?", (logo_url, user_id))
-            else:
-                conn.close()
-                return jsonify({"ok": False, "error": "Handle already taken. Rejoin with your exact User ID, Name, and Handle."}), 409
-    elif existing_id:
-        conn.close()
-        return jsonify({"ok": False, "error": "User ID already registered to another handle."}), 409
-    else:
-        conn.execute(
-            """
-            INSERT INTO users (user_id, display_name, handle, logo_url, active_tag, balance, escrow, burned, score, room, created_ts)
-            VALUES (?, ?, ?, ?, 'Rookie', 100, 0, 0, 0, '', ?)
-            """,
-            (user_id, display_name, handle, logo_url, int(time.time())),
-        )
-        add_ledger(conn, user_id, "welcome", 100, 100, 0, 0, "Starter ADCON")
-
-    conn.commit()
-    conn.close()
-    return json_with_cookie(build_state_payload((user_id, verified_owner)), user_id=user_id, is_owner=verified_owner)
-
-
-@app.route("/api/profile/logo", methods=["POST"])
-def api_profile_logo():
-    sess = get_session()
-    if not sess:
-        return jsonify({"ok": False, "error": "Create ID first."}), 401
-    user_id, _ = sess
-    logo_url = sanitize_image((request.get_json(silent=True) or {}).get("logo_url") or "", True)
-    conn = get_db()
-    conn.execute("UPDATE users SET logo_url = ? WHERE user_id = ?", (logo_url, user_id))
-    conn.commit()
-    conn.close()
-    return jsonify(build_state_payload(sess))
-
-
-@app.route("/api/logout", methods=["POST"])
-def api_logout():
-    return json_with_cookie(build_state_payload(None), clear=True)
-
-
-@app.route("/api/owner/claim-8", methods=["POST"])
-def api_owner_claim_8():
-    sess = get_session()
-    if not sess:
-        return jsonify({"ok": False, "error": "Sign in required."}), 401
-    user_id, verified_owner = sess
-    conn = get_db()
-    row = conn.execute("SELECT * FROM users WHERE user_id = ?", (user_id,)).fetchone()
-    if not row or not is_owner_handle_str(row["handle"]) or not verified_owner:
-        conn.close()
-        return jsonify({"ok": False, "error": "Only verified owner allowed."}), 403
-    new_bal = row["balance"] + 500
-    new_score = row["score"] + 50
-    conn.execute("UPDATE users SET balance = ?, score = ? WHERE user_id = ?", (new_bal, new_score, user_id))
-    add_ledger(conn, user_id, "owner_8", 500, new_bal, row["escrow"], row["burned"], "Secret button 8 bonus")
-    conn.commit()
-    conn.close()
-    return jsonify(build_state_payload(sess))
-
-
-@app.route("/api/ad", methods=["POST"])
-def api_ad():
-    sess = get_session()
-    if not sess:
-        return jsonify({"ok": False, "error": "Create ID first."}), 401
-    user_id, _ = sess
-    seconds = max(1, min(60, int((request.get_json(silent=True) or {}).get("seconds") or 5)))
-    now = int(time.time())
-    conn = get_db()
-    row = conn.execute("SELECT * FROM users WHERE user_id = ?", (user_id,)).fetchone()
-    if now - row["last_ad_ts"] < 3:
-        conn.close()
-        return jsonify({"ok": False, "error": "Please wait before watching another ad."}), 429
-    new_bal = row["balance"] + seconds
-    new_score = row["score"] + seconds
-    conn.execute("UPDATE users SET balance = ?, score = ?, last_ad_ts = ? WHERE user_id = ?", (new_bal, new_score, now, user_id))
-    add_ledger(conn, user_id, "ad", seconds, new_bal, row["escrow"], row["burned"], f"Ad watched ({seconds}s)")
-    conn.commit()
-    conn.close()
-    return jsonify(build_state_payload(sess))
-
-
-@app.route("/api/titles/buy", methods=["POST"])
-def api_buy_title():
-    sess = get_session()
-    if not sess:
-        return jsonify({"ok": False, "error": "Create ID first."}), 401
-    user_id, _ = sess
-    tag_key = ((request.get_json(silent=True) or {}).get("tag_key") or "").strip()
-    conn = get_db()
-    user = conn.execute("SELECT * FROM users WHERE user_id = ?", (user_id,)).fetchone()
-    title = conn.execute("SELECT * FROM titles WHERE tag_key = ?", (tag_key,)).fetchone()
-    if not title:
-        conn.close()
-        return jsonify({"ok": False, "error": "Title not found."}), 404
-    price = max(2000, int(title["price"]))
-    if title["copies_sold"] >= title["max_copies"]:
-        conn.close()
-        return jsonify({"ok": False, "error": "Title sold out."}), 400
-    if user["balance"] < price:
-        conn.close()
-        return jsonify({"ok": False, "error": "Insufficient balance."}), 400
-    new_bal = user["balance"] - price
-    new_burned = user["burned"] + (price // 10)
-    new_score = user["score"] + (price // 10)
-    conn.execute(
-        "UPDATE users SET balance = ?, burned = ?, score = ?, active_tag = ? WHERE user_id = ?",
-        (new_bal, new_burned, new_score, title["tag_name"], user_id),
-    )
-    conn.execute("UPDATE titles SET copies_sold = copies_sold + 1, owner_user_id = ? WHERE tag_key = ?", (user_id, tag_key))
-    add_ledger(conn, user_id, "title_buy", -price, new_bal, user["escrow"], new_burned, f"Bought {title['tag_name']}")
-    conn.commit()
-    conn.close()
-    return jsonify(build_state_payload(sess))
-
-
-@app.route("/api/posts", methods=["POST"])
-def api_create_post():
-    sess = get_session()
-    if not sess:
-        return jsonify({"ok": False, "error": "Create ID first."}), 401
-    user_id, _ = sess
-    data = request.get_json(silent=True) or {}
-    content = (data.get("content") or "").strip()[:500]
-    image_url = sanitize_image(data.get("image_url") or "", False)
-    if not content and not image_url:
-        return jsonify({"ok": False, "error": "Post cannot be empty."}), 400
-    now = int(time.time())
-    conn = get_db()
-    conn.execute("INSERT INTO posts (author_user_id, content, image_url, created_ts, updated_ts) VALUES (?, ?, ?, ?, ?)", (user_id, content or "Flex", image_url, now, now))
-    conn.commit()
-    conn.close()
-    return jsonify(build_state_payload(sess))
-
-
-@app.route("/api/comments", methods=["POST"])
-def api_create_comment():
-    sess = get_session()
-    if not sess:
-        return jsonify({"ok": False, "error": "Create ID first."}), 401
-    user_id, _ = sess
-    data = request.get_json(silent=True) or {}
-    post_id = int(data.get("post_id") or 0)
-    parent_id = data.get("parent_comment_id")
-    parent_id = int(parent_id) if parent_id else None
-    content = (data.get("content") or "").strip()[:400]
-    image_url = sanitize_image(data.get("image_url") or "", False)
-    if not content and not image_url:
-        return jsonify({"ok": False, "error": "Reply cannot be empty."}), 400
-    now = int(time.time())
-    conn = get_db()
-    conn.execute(
-        "INSERT INTO comments (post_id, parent_comment_id, author_user_id, content, image_url, created_ts, updated_ts) VALUES (?, ?, ?, ?, ?, ?, ?)",
-        (post_id, parent_id, user_id, content or ("Image reply" if parent_id else "Image"), image_url, now, now),
-    )
-    conn.commit()
-    conn.close()
-    return jsonify(build_state_payload(sess))
-
-
-@app.route("/api/social/edit", methods=["POST"])
-def api_social_edit():
-    sess = get_session()
-    if not sess:
-        return jsonify({"ok": False, "error": "Create ID first."}), 401
-    user_id, is_verified_owner = sess
-    data = request.get_json(silent=True) or {}
-    kind = data.get("kind")
-    item_id = int(data.get("id") or 0)
-    content = (data.get("content") or "").strip()[:500]
-    if not content:
-        return jsonify({"ok": False, "error": "Text is required."}), 400
-    table = "posts" if kind == "post" else "comments"
-    conn = get_db()
-    row = conn.execute(f"SELECT * FROM {table} WHERE id = ?", (item_id,)).fetchone()
-    if not row or (row["author_user_id"] != user_id and not is_verified_owner):
-        conn.close()
-        return jsonify({"ok": False, "error": "You can only edit your own item."}), 403
-    conn.execute(f"UPDATE {table} SET content = ?, updated_ts = ? WHERE id = ?", (content, int(time.time()), item_id))
-    conn.commit()
-    conn.close()
-    return jsonify(build_state_payload(sess))
-
-
-@app.route("/api/social/delete", methods=["POST"])
-def api_social_delete():
-    sess = get_session()
-    if not sess:
-        return jsonify({"ok": False, "error": "Create ID first."}), 401
-    user_id, is_verified_owner = sess
-    data = request.get_json(silent=True) or {}
-    kind = data.get("kind")
-    item_id = int(data.get("id") or 0)
-    conn = get_db()
-    if kind == "post":
-        row = conn.execute("SELECT * FROM posts WHERE id = ?", (item_id,)).fetchone()
-        if not row or (row["author_user_id"] != user_id and not is_verified_owner):
-            conn.close()
-            return jsonify({"ok": False, "error": "You can only delete your own post."}), 403
-        conn.execute("DELETE FROM comments WHERE post_id = ?", (item_id,))
-        conn.execute("DELETE FROM posts WHERE id = ?", (item_id,))
-    else:
-        row = conn.execute("SELECT * FROM comments WHERE id = ?", (item_id,)).fetchone()
-        if not row or (row["author_user_id"] != user_id and not is_verified_owner):
-            conn.close()
-            return jsonify({"ok": False, "error": "You can only delete your own comment."}), 403
-        conn.execute("DELETE FROM comments WHERE parent_comment_id = ?", (item_id,))
-        conn.execute("DELETE FROM comments WHERE id = ?", (item_id,))
-    conn.commit()
-    conn.close()
-    return jsonify(build_state_payload(sess))
-
-
-@app.route("/api/social/react", methods=["POST"])
-def api_social_react():
-    sess = get_session()
-    if not sess:
-        return jsonify({"ok": False, "error": "Create ID first."}), 401
-    user_id, _ = sess
-    data = request.get_json(silent=True) or {}
-    target_type = "post" if data.get("target_type") == "post" else "comment"
-    target_id = int(data.get("target_id") or 0)
-    kind = "like" if data.get("kind") == "like" else "dislike"
-    conn = get_db()
-    existing = conn.execute(
-        "SELECT * FROM reactions WHERE target_type = ? AND target_id = ? AND user_id = ?",
-        (target_type, target_id, user_id),
-    ).fetchone()
-    if existing and existing["kind"] == kind:
-        conn.execute("DELETE FROM reactions WHERE id = ?", (existing["id"],))
-    else:
-        conn.execute(
-            """
-            INSERT INTO reactions (target_type, target_id, user_id, kind)
-            VALUES (?, ?, ?, ?)
-            ON CONFLICT(target_type, target_id, user_id) DO UPDATE SET kind = excluded.kind
-            """,
-            (target_type, target_id, user_id, kind),
-        )
-    conn.commit()
-    conn.close()
-    return jsonify(build_state_payload(sess))
-
-
-@app.errorhandler(404)
-def handle_404(e):
-    if request.path.startswith("/api/"):
-        return jsonify({"ok": False, "error": "Endpoint not found."}), 404
-    return render_template_string(HTML_PAGE, season=SEASON_NAME, owner_handle=OWNER_HANDLE), 404
-
-
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)), debug=False)
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)), debug=True)
